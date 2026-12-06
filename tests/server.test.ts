@@ -9,6 +9,7 @@ import { WebSocket } from 'ws';
 import sharp from 'sharp';
 import { createApp } from '../src/server/app.ts';
 import type { Config } from '../src/server/config.ts';
+import type { TabLayout } from '../src/shared/tabLayout.ts';
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'web-terminal-test-'));
@@ -46,19 +47,80 @@ async function connect(url: string, token: string, id: string, cols = 100, rows 
 async function watchSessions(url: string, token: string) {
   const ws = new WebSocket(url.replace('http', 'ws') + '/ws');
   const updates: any[][] = [];
-  ws.on('message', raw => { const message = JSON.parse(raw.toString()); if (message.type === 'sessions') updates.push(message.sessions); });
+  let layout: TabLayout | null = null;
+  ws.on('message', raw => {
+    const message = JSON.parse(raw.toString());
+    if (message.type === 'sessions') { updates.push(message.sessions); layout = message.tabLayout; }
+  });
   await once(ws, 'open');
   ws.send(JSON.stringify({ type: 'auth', protocol: 2, token, scope: 'sessions' }));
-  const waitFor = async (predicate: (sessions: any[]) => boolean) => {
+  const waitFor = async (predicate: (sessions: any[], layout: TabLayout | null) => boolean) => {
     const deadline = Date.now() + 5000;
-    while (!updates.length || !predicate(updates.at(-1)!)) {
+    while (!updates.length || !predicate(updates.at(-1)!, layout)) {
       if (Date.now() > deadline) throw new Error('会话状态推送超时');
       await new Promise(resolve => setTimeout(resolve, 20));
     }
   };
   await waitFor(() => true);
-  return { ws, updates, waitFor };
+  return { ws, updates, waitFor, get layout() { return layout; } };
 }
+
+test('服务端导入旧标签布局，同步多端操作，并在重开和重启后保留布局', async () => {
+  const f = await fixture();
+  const sockets: WebSocket[] = [];
+  const post = (path: string, body: unknown) => f.api(path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const readLayout = async (): Promise<TabLayout | null> => (await (await f.api('/api/tab-layout')).json()).layout;
+  const create = async (body: object = {}) => {
+    const response = await post('/api/sessions', body);
+    assert.equal(response.status, 201);
+    return (await response.json()).id as string;
+  };
+  try {
+    const first = await create(), second = await create();
+    assert.equal((await post('/api/sessions', { replaceId: first })).status, 409);
+    // 首次重启读取升级前的会话文件格式，旧会话仍可用于浏览器布局导入。
+    await f.restart();
+    const left = await watchSessions(f.url(), f.config.token); sockets.push(left.ws);
+    const right = await watchSessions(f.url(), f.config.token); sockets.push(right.ws);
+    assert.deepEqual(left.updates[0].map(s => s.id), [first, second]);
+    assert.equal(left.layout, null);
+    assert.equal(await readLayout(), null);
+    assert.equal((await fetch(f.url() + '/api/tab-layout')).status, 401);
+    const group = { id: 'work', name: '项目', color: 'blue', collapsed: true, sessionIds: [first] };
+    const legacy = { order: ['group:work', `session:${second}`], groups: [group], colors: { [first]: 'pink' } };
+    const imported = await post('/api/tab-layout', { type: 'import', layout: legacy });
+    assert.equal(imported.status, 200);
+    assert.deepEqual((await imported.json()).layout, legacy);
+    const duplicate = await post('/api/tab-layout', { type: 'import', layout: { order: [], groups: [] } });
+    assert.deepEqual((await duplicate.json()).layout, legacy);
+    assert.equal((await post('/api/tab-layout', { type: 'drop' })).status, 400);
+
+    const edits = await Promise.all([
+      post('/api/tab-layout', { type: 'color', sessionId: second, color: 'green' }),
+      post('/api/tab-layout', { type: 'move', item: { kind: 'session', id: second }, direction: 'first' }),
+    ]);
+    assert.deepEqual(edits.map(response => response.status), [200, 200]);
+    const synced = await readLayout();
+    assert.deepEqual(synced, { ...legacy, order: [`session:${second}`, 'group:work'], colors: { [first]: 'pink', [second]: 'green' } });
+    await Promise.all([left, right].map(observer => observer.waitFor((_, layout) =>
+      layout?.order[0] === `session:${second}` && layout.colors?.[second] === 'green')));
+    assert.deepEqual(left.layout, synced);
+    assert.deepEqual(right.layout, synced);
+
+    const reopened = await create({ replaceId: first });
+    const inherited = { ...synced, groups: [{ ...group, sessionIds: [reopened] }], colors: { [reopened]: 'pink', [second]: 'green' } };
+    await right.waitFor((list, layout) => !list.some(s => s.id === first) && layout?.colors?.[reopened] === 'pink');
+    assert.deepEqual(right.layout, inherited);
+    await f.restart();
+    assert.deepEqual(await readLayout(), inherited);
+    const reconnected = await watchSessions(f.url(), f.config.token); sockets.push(reconnected.ws);
+    assert.deepEqual(reconnected.layout, inherited);
+    assert.equal((await f.api(`/api/sessions/${reopened}`, { method: 'DELETE' })).status, 200);
+    assert.deepEqual(await readLayout(), { order: [`session:${second}`], groups: [], colors: { [second]: 'green' } });
+  } finally { for (const socket of sockets) socket.terminate(); await f.close(); }
+});
 
 test('后端统一推送运行与输出状态，未打开终端的设备和重连设备保持一致', async () => {
   const f = await fixture();

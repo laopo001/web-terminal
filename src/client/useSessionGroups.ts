@@ -1,33 +1,45 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import type { SessionInfo } from '../shared/protocol';
-import { loadTabLayout, parseTabLayout, replaceSessionTab, reconcileTabLayout, saveTabLayout, tabLayoutStorageKey, updateTabLayout, type TabLayout, type TabLayoutAction } from './sessionGroups';
+import { useEffect, useRef } from 'react';
+import { api } from './api';
+import { clearLegacyTabLayout, loadLegacyTabLayout, type TabLayout, type TabLayoutAction } from './sessionGroups';
 
-export function useSessionGroups(sessions: SessionInfo[], ready: boolean, onNotice: (message: string) => void) {
-  const [layout, setLayout] = useState(loadTabLayout);
-  const latest = useRef(layout);
-  const ids = sessions.map(session => session.id);
-  const signature = JSON.stringify(ids);
-  const persist = useCallback((next: TabLayout) => {
-    latest.current = next; setLayout(next);
-    try { saveTabLayout(next); }
-    catch { onNotice('标签布局暂时无法保存，当前窗口仍可使用。'); }
-  }, [onNotice]);
+export function useSessionGroups(
+  token: string | null,
+  onLayout: (layout: TabLayout | null) => void,
+  onError: (error: unknown, message: string) => void,
+) {
+  const connection = useRef<{ signal: AbortSignal; pending: Promise<void> } | null>(null);
+
   useEffect(() => {
-    if (!ready) return;
-    const next = reconcileTabLayout(latest.current, ids);
-    if (JSON.stringify(next) !== JSON.stringify(latest.current)) persist(next);
-  }, [signature, ready, persist]);
-  useEffect(() => {
-    const sync = (event: StorageEvent) => {
-      if (event.key !== tabLayoutStorageKey) return;
-      let next: TabLayout;
-      try { next = parseTabLayout(JSON.parse(event.newValue || 'null')); } catch { return; }
-      latest.current = next; setLayout(next);
-    };
-    window.addEventListener('storage', sync);
-    return () => window.removeEventListener('storage', sync);
-  }, []);
-  const change = (action: TabLayoutAction) => persist(updateTabLayout(latest.current, ids, action));
-  const replace = (oldId: string, newId: string) => persist(replaceSessionTab(latest.current, oldId, newId));
-  return { layout, change, replace };
+    if (!token) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const legacy = loadLegacyTabLayout();
+    const pending = legacy ? api<{ layout: TabLayout | null }>(token, '/api/tab-layout', {
+      method: 'POST', body: JSON.stringify({ type: 'import', layout: legacy }), signal,
+    }).then(({ layout }) => {
+      if (signal.aborted) return;
+      clearLegacyTabLayout();
+      onLayout(layout);
+    }).catch(error => {
+      if (!signal.aborted) onError(error, '导入旧标签布局失败');
+    }) : Promise.resolve();
+    connection.current = { signal, pending };
+    return () => { controller.abort(); connection.current = null; };
+  }, [token, onLayout, onError]);
+
+  const change = (action: TabLayoutAction) => {
+    const current = connection.current;
+    if (!token || !current) return;
+    current.pending = current.pending.then(async () => {
+      if (current.signal.aborted) return;
+      const { layout } = await api<{ layout: TabLayout | null }>(token, '/api/tab-layout', {
+        method: 'POST', body: JSON.stringify(action), signal: current.signal,
+      });
+      if (!current.signal.aborted) onLayout(layout);
+    }).catch(error => {
+      if (!current.signal.aborted) onError(error, '保存标签布局失败');
+    });
+  };
+
+  return { change, flush: () => connection.current?.pending };
 }

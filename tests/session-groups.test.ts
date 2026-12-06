@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { SessionInfo } from '../src/shared/protocol';
-import { loadTabLayout, parseTabLayout, replaceSessionTab, reconcileTabLayout, saveTabLayout, sessionTabBlocks, updateTabLayout, type TabLayout, type TabLayoutAction } from '../src/client/sessionGroups.ts';
+import { parseTabLayout, replaceSessionTab, reconcileTabLayout, sessionTabBlocks, updateTabLayout, type TabLayout, type TabLayoutAction } from '../src/shared/tabLayout.ts';
 
 const ids = ['a', 'b', 'c', 'd'];
 const fresh = () => reconcileTabLayout({ order: [], groups: [] }, ids);
@@ -10,7 +10,7 @@ const create = (layout: TabLayout, sessionId: string, id = 'project') => update(
 const sessions: SessionInfo[] = ids.map(id => ({ id, name: id, cwd: '/', createdAt: '', running: true }));
 const flattened = (layout: TabLayout) => sessionTabBlocks(sessions, layout).flatMap(block => block.sessions.map(session => session.id));
 
-test('本机标签置前、前后移动与拖放保留顺序，不改变服务端会话列表', () => {
+test('标签置前、前后移动与拖放保留顺序，不改变服务端会话列表', () => {
   let layout = fresh();
   const original = structuredClone(sessions);
   layout = update(layout, { type: 'move', item: {kind:'session',id:'c'}, direction:'first' });
@@ -65,22 +65,6 @@ test('刷新恢复名称、颜色、折叠与顺序，新会话只追加到末�
   assert.deepEqual(restored.order, [...layout.order, 'session:new']);
   assert.equal(restored.groups[0].collapsed, true);
   assert.deepEqual(restored.groups[0].sessionIds, ['a']);
-});
-
-test('两个客户端独立保存布局，读取及保存失败有明确契约', () => {
-  const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
-  const a = new Map<string, string>(), b = new Map<string, string>();
-  const use = (data: Map<string, string>) => Object.defineProperty(globalThis, 'localStorage', { configurable:true, value:{ getItem:(key:string)=>data.get(key)??null, setItem:(key:string,value:string)=>data.set(key,value) } });
-  try {
-    use(a); const left = create(fresh(), 'a'); saveTabLayout(left);
-    use(b); assert.deepEqual(loadTabLayout(), {order:[],groups:[]});
-    const right = update(fresh(), {type:'move',item:{kind:'session',id:'d'},direction:'first'}); saveTabLayout(right);
-    use(a); assert.deepEqual(loadTabLayout(), left);
-    use(b); assert.deepEqual(loadTabLayout(), right);
-    Object.defineProperty(globalThis,'localStorage',{configurable:true,get:()=>{throw new Error('denied');}});
-    assert.deepEqual(loadTabLayout(), {order:[],groups:[]});
-    assert.throws(()=>saveTabLayout(left), /denied/);
-  } finally { if(previous) Object.defineProperty(globalThis,'localStorage',previous); else Reflect.deleteProperty(globalThis,'localStorage'); }
 });
 
 test('损坏的本地记录不会隐藏会话，重复成员和失效拖放会被清理', () => {

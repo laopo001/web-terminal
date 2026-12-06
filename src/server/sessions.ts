@@ -7,6 +7,7 @@ import type { WebSocket } from 'ws';
 import type { Config } from './config.ts';
 import type { SessionInfo, ServerMessage } from '../shared/protocol.ts';
 import { pasteText } from '../shared/terminalInput.ts';
+import { parseTabLayout, reconcileTabLayout, replaceSessionTab, updateTabLayout, type TabLayout, type TabLayoutAction } from '../shared/tabLayout.ts';
 import { foregroundInfo } from './processInfo.ts';
 import { TerminalScreen } from './terminalScreen.ts';
 import { Files, HttpError } from './files.ts';
@@ -23,6 +24,7 @@ export function send(ws: WebSocket, message: ServerMessage) {
 }
 export class Sessions {
   private entries = new Map<string, Session>();
+  private tabLayout: TabLayout | null = null;
   private shuttingDown = false;
   private watchers = new Set<WebSocket>();
   private refreshTimer?: ReturnType<typeof setInterval>;
@@ -30,13 +32,17 @@ export class Sessions {
   constructor(private config: Config, private files: Files) {
     const saved = join(config.dataDir, 'sessions.yaml');
     if (existsSync(saved)) {
-      const records = parse(readFileSync(saved, 'utf8'));
+      const state = parse(readFileSync(saved, 'utf8'));
+      const records = Array.isArray(state) ? state : state?.sessions;
       if (!Array.isArray(records)) throw new Error('sessions.yaml 格式无效');
       for (const record of records as SessionInfo[]) {
         if (!/^[a-f0-9-]{36}$/.test(record.id)) continue;
         const { id, name, cwd, createdAt } = record;
         const info: SessionInfo = { id, name, cwd, createdAt, running: false, outputActive: false };
         this.entries.set(info.id, this.makeSession(info));
+      }
+      if (!Array.isArray(state) && state.tabLayout != null) {
+        this.tabLayout = reconcileTabLayout(parseTabLayout(state.tabLayout), [...this.entries.keys()]);
       }
     }
   }
@@ -49,10 +55,29 @@ export class Sessions {
       }) };
     return session;
   }
-  private save() {
+  private save(layout = this.tabLayout, records = [...this.entries.values()].map(s => s.info)) {
     const file = join(this.config.dataDir, 'sessions.yaml');
-    writeFileSync(`${file}.tmp`, stringify([...this.entries.values()].map(s => s.info)), { mode: 0o600 });
+    writeFileSync(`${file}.tmp`, stringify(layout === null ? records : { sessions: records, tabLayout: layout }), { mode: 0o600 });
     renameSync(`${file}.tmp`, file);
+  }
+  get layout() { return this.tabLayout; }
+  importTabLayout(value: unknown) {
+    if (this.tabLayout !== null) return this.tabLayout;
+    return this.changeTabLayout(parseTabLayout(value));
+  }
+  applyTabLayout(action: TabLayoutAction) {
+    return this.changeTabLayout(updateTabLayout(this.tabLayout ?? { order: [], groups: [] }, [...this.entries.keys()], action));
+  }
+  private changeTabLayout(candidate: TabLayout) {
+    const ids = [...this.entries.keys()];
+    const previous = this.tabLayout ?? reconcileTabLayout({ order: [], groups: [] }, ids);
+    const next = reconcileTabLayout(candidate, ids);
+    if (JSON.stringify(next) !== JSON.stringify(previous)) {
+      this.save(next);
+      this.tabLayout = next;
+      this.publish();
+    }
+    return this.tabLayout;
   }
   get(id: string) {
     const session = this.entries.get(id);
@@ -72,7 +97,7 @@ export class Sessions {
   }
   async list() { return Promise.all([...this.entries.keys()].map(id => this.current(id))); }
   private publish(ws?: WebSocket) {
-    const message: ServerMessage = { type: 'sessions', sessions: [...this.entries.values()].map(session => ({ ...session.info })) };
+    const message: ServerMessage = { type: 'sessions', sessions: [...this.entries.values()].map(session => ({ ...session.info })), tabLayout: this.tabLayout };
     if (ws) send(ws, message);
     else for (const watcher of this.watchers) send(watcher, message);
   }
@@ -124,22 +149,34 @@ export class Sessions {
       });
     }, 800);
   }
-  async create(name?: unknown, cwd?: unknown) {
-    if (this.entries.size >= 32) throw new HttpError(409, '最多保留 32 个会话，请结束不需要的会话');
+  async create(name?: unknown, cwd?: unknown, replaceId?: unknown) {
     if (name !== undefined && (typeof name !== 'string' || name.length > 80)) throw new HttpError(400, '会话名称最多 80 字符');
     if (cwd !== undefined && typeof cwd !== 'string') throw new HttpError(400, '工作目录无效');
+    if (replaceId !== undefined && typeof replaceId !== 'string') throw new HttpError(400, '替换的会话无效');
     const dir = await this.files.directory((cwd as string) || this.config.defaultCwd);
+    const replaced = replaceId === undefined ? undefined : this.get(replaceId);
+    if (replaced?.info.running) throw new HttpError(409, '只能重新打开已结束的会话');
+    if (!replaced && this.entries.size >= 32) throw new HttpError(409, '最多保留 32 个会话，请结束不需要的会话');
     const id = randomUUID();
     const info: SessionInfo = { id, name: (name as string)?.trim() || `终端 ${this.entries.size + 1}`, cwd: dir, createdAt: new Date().toISOString(), running: true, outputActive: false };
     const session = this.makeSession(info);
+    const records = [...this.entries.values()].map(entry => entry === replaced ? info : entry.info);
+    if (!replaced) records.push(info);
+    const layout = this.tabLayout === null ? null : reconcileTabLayout(
+      replaced ? replaceSessionTab(this.tabLayout, replaced.info.id, id) : this.tabLayout, records.map(record => record.id),
+    );
     try {
-      this.entries.set(id, session);
       this.ensureProcess(session);
+      this.save(layout, records);
     } catch (error) {
-      this.entries.delete(id); void session.screen.dispose();
+      session.process?.kill(); void session.screen.dispose();
       throw error;
     }
-    this.save();
+    if (replaced) {
+      this.entries = new Map([...this.entries].map(([key, entry]) => entry === replaced ? [id, session] : [key, entry]));
+      void this.disposeSession(replaced).catch(error => console.error('清理已替换会话失败', error));
+    } else this.entries.set(id, session);
+    this.tabLayout = layout;
     this.publish();
     return info;
   }
@@ -172,7 +209,7 @@ export class Sessions {
     });
     terminalProcess.onExit(({ exitCode }) => {
       session.process = undefined;
-      if (this.shuttingDown) return;
+      if (this.shuttingDown || this.entries.get(session.info.id) !== session) return;
       void session.screen.run(() => {
         session.info.running = false; session.info.progress = undefined; this.stopActivity(session); clearTimeout(session.cwdTimer); session.cwdTimer = undefined; this.save(); this.publish();
         for (const ws of session.clients.keys()) { send(ws, { type: 'exit', exitCode }); ws.close(4404, '会话已结束'); }
@@ -254,14 +291,21 @@ export class Sessions {
   }
   async remove(id: string) {
     const session = this.get(id);
+    const records = [...this.entries.values()].filter(entry => entry !== session).map(entry => entry.info);
+    const layout = this.tabLayout === null ? null : reconcileTabLayout(this.tabLayout, records.map(record => record.id));
+    this.save(layout, records);
+    this.entries.delete(id);
+    this.tabLayout = layout;
+    this.publish();
+    await this.disposeSession(session);
+  }
+  private async disposeSession(session: Session) {
     this.stopActivity(session);
     clearTimeout(session.cwdTimer); session.cwdTimer = undefined;
     session.process?.kill();
     for (const ws of session.clients.keys()) ws.close(1000, '会话已结束');
-    this.entries.delete(id); this.save();
-    this.publish();
     await session.screen.dispose();
-    await this.files.removeUploads(id);
+    await this.files.removeUploads(session.info.id);
   }
   async shutdown() {
     this.shuttingDown = true; this.save();

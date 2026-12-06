@@ -4,7 +4,9 @@ HTTP 请求使用 `Authorization: Bearer <token>`。GET /api/auth 验证 token �
 
 - GET /api/info → ServerInfo
 - GET /api/sessions → SessionInfo[]
-- POST /api/sessions，JSON `{name?:string,cwd?:string}` → SessionInfo (201)，默认目录由 info 提供，不自动执行 Codex。
+- POST /api/sessions，JSON `{name?:string,cwd?:string,replaceId?:string}` → SessionInfo (201)，默认目录由 info 提供，不自动执行 Codex。传入 `replaceId` 时替换已结束的会话，并继承标签位置、分组和颜色。
+- GET /api/tab-layout → `{layout:TabLayout|null}`，`null` 代表采用默认顺序且尚无自定义布局。
+- POST /api/tab-layout，提交 `TabLayoutAction` 或 `{type:"import",layout:TabLayout}` → `{layout:TabLayout|null}`。服务端按最新布局应用操作，已有自定义布局时保留服务端布局。
 - DELETE /api/sessions/:id → `{ok:true}`，会结束 shell，前端需用户明确点结束并确认。
 - GET /api/sessions/:id/files/meta?path=... → FileInfo。相对路径按该会话当前 cwd 解析；可传 base=已知的绝对 cwd 固定解析基准。
 - GET /api/sessions/:id/files/content?path=...&thumbnail=1 → 图片缩略图。省略 thumbnail 获取原图或原始文件，可加 download=1 下载。使用鉴权 fetch 转 blob URL，不将 token 放 URL。
@@ -12,7 +14,7 @@ HTTP 请求使用 `Authorization: Bearer <token>`。GET /api/auth 验证 token �
 
 WebSocket 同源 /ws，不使用 query token。连接后 5 秒内发送 `auth`（`protocol: 2`）；服务端先发送 `snapshot`（画面、行列数、尺寸控制权），再发送 `ready`，后续增量为 `output`。快照与增量必须顺序写入 xterm。终端查询由服务端统一响应，浏览器拦截自动响应，避免多端重复回传。
 
-标签状态使用独立只读订阅：发送 `{type:"auth",protocol:2,token,scope:"sessions"}`，接收 `{type:"sessions",sessions:SessionInfo[]}`。订阅覆盖全部会话，不连接 PTY、不占用尺寸控制权。`running` 表示后端 Shell 存活，`outputActive` 由后端在真实 PTY 输出时置为 true，800ms 无输出后置为 false；历史快照不会触发。创建、退出、删除及输出活动变化立即推送，前台命令和目录每 5 秒刷新。连接和重连先收到当前完整状态，前端不再根据本地终端连接或输出计时推断标签状态。
+标签状态使用独立只读订阅：发送 `{type:"auth",protocol:2,token,scope:"sessions"}`，接收 `{type:"sessions",sessions:SessionInfo[],tabLayout:TabLayout|null}`。订阅覆盖全部会话，不连接 PTY、不占用尺寸控制权。`running` 表示后端 Shell 存活，`outputActive` 由后端在真实 PTY 输出时置为 true，800ms 无输出后置为 false；历史快照不会触发。创建、退出、删除、标签布局及输出活动变化立即推送，前台命令和目录每 5 秒刷新。连接和重连先收到当前完整状态，前端不再根据本地终端连接或输出计时推断标签状态。
 
 `title` 来自 CLI 的 OSC 0/2 标题序列，前端保留原文。可选 `progress:{state:1|2|3|4,value:number}` 来自 OSC 9;4：1 为百分比进度、2 为错误、3 为不确定进度、4 为暂停或警告，value 为 0–100。状态 0、终端重置或 Shell 退出清除 progress；服务重启不恢复旧进度。进度与 outputActive 独立，随会话状态推送并在重连时返回当前值。
 

@@ -1,3 +1,5 @@
+import type { TabLayout } from './tabLayout.ts';
+
 /** CLI 通过 OSC 9;4 报告的进度；状态 0 对应清除 progress。 */
 export interface TerminalProgress {
   state: 1 | 2 | 3 | 4;
@@ -37,7 +39,7 @@ export type ClientMessage =
   | { type: 'resize'; cols: number; rows: number }
   | { type: 'claim'; cols: number; rows: number };
 export type ServerMessage =
-  | { type: 'sessions'; sessions: SessionInfo[] }
+  | { type: 'sessions'; sessions: SessionInfo[]; tabLayout?: TabLayout | null }
   | { type: 'ready'; session: SessionInfo }
   | { type: 'snapshot'; data: string; cols: number; rows: number; controller: boolean }
   | { type: 'control'; controller: boolean }

@@ -8,6 +8,7 @@ import sharp from 'sharp';
 import { authenticate, validToken } from './auth.ts';
 import { Files, HttpError } from './files.ts';
 import { Sessions, send } from './sessions.ts';
+import { parseTabLayoutAction } from './tabLayoutAction.ts';
 import type { Config } from './config.ts';
 import { embeddingHeaders } from './embedding.ts';
 import { randomUUID } from 'node:crypto';
@@ -44,7 +45,16 @@ export async function createApp(config: Config, options: { dev?: boolean; static
     res.json(await files.directories(typeof req.query.path === 'string' && req.query.path ? req.query.path : config.defaultCwd));
   });
   app.get('/api/sessions', async (_req, res) => res.json(await sessions.list()));
-  app.post('/api/sessions', async (req, res) => res.status(201).json(await sessions.create(req.body?.name, req.body?.cwd)));
+  app.post('/api/sessions', async (req, res) => res.status(201).json(await sessions.create(req.body?.name, req.body?.cwd, req.body?.replaceId)));
+  app.get('/api/tab-layout', (_req, res) => res.json({ layout: sessions.layout }));
+  app.post('/api/tab-layout', (req, res) => {
+    const body = req.body;
+    if (body?.type === 'import' && body.layout && Array.isArray(body.layout.order) && Array.isArray(body.layout.groups)) {
+      res.json({ layout: sessions.importTabLayout(body.layout) });
+    } else {
+      res.json({ layout: sessions.applyTabLayout(parseTabLayoutAction(body)) });
+    }
+  });
   app.delete('/api/sessions/:id', async (req, res) => { await sessions.remove(req.params.id); res.json({ ok: true }); });
   app.post('/api/sessions/:id/uploads', (req, _res, next) => { sessions.get(String(req.params.id)); next(); }, upload.single('file'), async (req, res) => {
     if (!req.file) throw new HttpError(400, '请选择图片');
