@@ -120,7 +120,6 @@ export function SessionTabs({ sessions, selected, reachable, onSelect, onClose, 
         <strong>{name}</strong><small>{folder}</small>
       </button>
       <button className="tab-more" aria-label={`${name} 的标签菜单`} title="标签菜单（也可右键标签）" aria-haspopup="menu" aria-expanded={menu?.kind === 'session' && menu.session.id === session.id} onClick={event => sessionMenu(event, session)}>⋯</button>
-      <button className="end" aria-label={`结束 ${name}`} title={`结束 ${name}`} onClick={() => onClose(session)}>×</button>
     </div>;
   };
   const currentGroup = menu?.kind === 'session' ? groups.find(group => group.sessionIds.includes(menu.session.id)) : undefined;
@@ -163,6 +162,8 @@ export function SessionTabs({ sessions, selected, reachable, onSelect, onClose, 
         color={layout.colors?.[menu.session.id]}
         onChange={color => { change({ type: 'color', sessionId: menu.session.id, color }); closeMenu(); }}
       />
+      <hr />
+      <button className="tab-menu-close" role="menuitem" onClick={() => { closeMenu(); onClose(menu.session); }}>关闭标签</button>
     </> : <>
       <button role="menuitem" onClick={() => { setEditing({group:menu.group}); closeMenu(); }}>编辑名称和颜色…</button>
       <button role="menuitem" onClick={() => { toggleGroup(menu.group.id); closeMenu(); }}>{menu.group.collapsed ? '展开分组' : '折叠分组'}</button>
