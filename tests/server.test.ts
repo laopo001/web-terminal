@@ -202,10 +202,15 @@ test('会话状态订阅需鉴权且不能写入终端，重启后不恢复运�
     observer.ws.send(JSON.stringify({ type: 'input', data: 'exit\r' }));
     assert.equal((await closed)[0], 4404);
     assert.equal((await f.runtime.sessions.current(id)).running, true);
+    const terminal = await connect(f.url(), f.config.token, id); sockets.push(terminal.ws);
+    const beforeRestart = await watchSessions(f.url(), f.config.token); sockets.push(beforeRestart.ws);
+    terminal.send("printf '\\033]0;重启前标题\\a'; exec sleep 30\r");
+    await beforeRestart.waitFor(list => list.some(s => s.id === id && s.title === '重启前标题' && s.processName === 'sleep'));
     await f.restart();
     const restored = await watchSessions(f.url(), f.config.token); sockets.push(restored.ws);
     const info = restored.updates[0].find(s => s.id === id);
     assert.equal(info.running, false); assert.equal(info.outputActive, false);
+    assert.equal(info.title, '重启前标题'); assert.equal(info.processName, 'sleep');
   } finally { for (const socket of sockets) socket.terminate(); await f.close(); }
 });
 

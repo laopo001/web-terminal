@@ -37,8 +37,12 @@ export class Sessions {
       if (!Array.isArray(records)) throw new Error('sessions.yaml 格式无效');
       for (const record of records as SessionInfo[]) {
         if (!/^[a-f0-9-]{36}$/.test(record.id)) continue;
-        const { id, name, cwd, createdAt } = record;
-        const info: SessionInfo = { id, name, cwd, createdAt, running: false, outputActive: false };
+        const { id, name, cwd, createdAt, processName, title } = record;
+        const info: SessionInfo = {
+          id, name, cwd, createdAt, running: false, outputActive: false,
+          processName: typeof processName === 'string' ? processName : undefined,
+          title: typeof title === 'string' ? title : undefined,
+        };
         this.entries.set(info.id, this.makeSession(info));
       }
       if (!Array.isArray(state) && state.tabLayout != null) {

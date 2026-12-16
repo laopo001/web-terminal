@@ -29,12 +29,12 @@ function isVsCodeEmbed(): boolean {
 }
 
 type Props = {
-  session: SessionInfo; token: string; active: boolean; fontFamily: string; interactionMode: InteractionMode; maxUploadBytes: number;
+  session: SessionInfo; token: string; active: boolean; blocked: boolean; fontFamily: string; interactionMode: InteractionMode; maxUploadBytes: number;
   onNotice: (text: string) => void; onUnauthorized: () => void;
 };
 
 /** 首次选中后保留；隐藏只停止交互与尺寸上报，连接和画面继续更新。 */
-export function SessionPane({ session, token, active, fontFamily, interactionMode, maxUploadBytes, onNotice: setNotice, onUnauthorized: logout }: Props) {
+export function SessionPane({ session, token, active, blocked, fontFamily, interactionMode, maxUploadBytes, onNotice: setNotice, onUnauthorized: logout }: Props) {
   const sessionId = session.id;
   const activeRef = useRef(active);
   const fontRef = useRef(fontFamily);
@@ -383,7 +383,7 @@ export function SessionPane({ session, token, active, fontFamily, interactionMod
     else { revokeHover(); termRef.current?.blur(); composing.current = false; copyModeRef.current = false; updateInputFocusRef.current(); setCopyMode(false); cancelTouchRef.current(); }
   }, [active, revokeHover]);
 
-  return <div className="content session-pane" hidden={!active} data-session-id={sessionId}><div className="terminal-pane"><div className="terminal-wrap" onPasteCapture={onPaste} onDrop={onDrop} onDragOver={e => e.preventDefault()}><div ref={terminalHost} className="terminal-host" /></div><div className="composer-dock"><div className="composer-panel" onPasteCapture={onPaste} onDrop={onDrop} onDragOver={e => e.preventDefault()}>
+  return <div className="content session-pane" hidden={!active} inert={blocked} data-session-id={sessionId}><div className="terminal-pane"><div className="terminal-wrap" onPasteCapture={onPaste} onDrop={onDrop} onDragOver={e => e.preventDefault()}><div ref={terminalHost} className="terminal-host" /></div><div className="composer-dock"><div className="composer-panel" onPasteCapture={onPaste} onDrop={onDrop} onDragOver={e => e.preventDefault()}>
         {uploads.length > 0 && <div className="composer-attachments" aria-label="待发送附件">
           <span className="attachment-count" title={`${uploads.length} 个附件`}><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><path d="m21 11.5-8.5 8.5a6 6 0 0 1-8.5-8.5l9-9a4 4 0 0 1 5.7 5.7l-9 9a2 2 0 0 1-2.9-2.9l8.5-8.5" /></svg> {uploads.length}</span>
           <div className="attachment-list">{uploads.map(item => <div key={item.id} className={`attachment-card ${item.failed ? 'error' : ''}`}>
