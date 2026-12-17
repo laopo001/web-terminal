@@ -109,13 +109,14 @@ export function SessionTabs({ sessions, selected, reachable, onSelect, onClose, 
     const tabColor = layout.colors?.[session.id];
     const colorInfo = tabColor ? groupColorStyles[tabColor] : undefined;
     const placement = dropTarget?.kind === 'session' && dropTarget.id === session.id ? ` drop-${dropTarget.side}` : '';
-    return <div className={`session ${active ? 'active' : ''}${tabColor ? ' colored' : ''}${placement}${dragged?.kind === 'session' && dragged.id === session.id ? ' dragging' : ''}`} key={session.id} data-session-id={session.id} data-tab-color={tabColor}
+    return <div className={`session${active ? ' active' : ''}${outputActive ? ' output-active' : ''}${tabColor ? ' colored' : ''}${placement}${dragged?.kind === 'session' && dragged.id === session.id ? ' dragging' : ''}`} key={session.id} data-session-id={session.id} data-tab-color={tabColor}
       style={colorInfo ? ({ '--tab-color': colorInfo.color } as CSSProperties) : undefined}
       draggable onDragStart={event => startDrag(event, {kind:'session',id:session.id})} onDragEnd={stopDrag}
       onDragOver={event => over(event, sessionDrop(event, session.id))} onDrop={event => drop(event, sessionDrop(event, session.id))}
       onContextMenu={event => sessionMenu(event, session, true)}>
+      {outputActive && <span className="session-output-bar" aria-label="终端正在输出" />}
       <button className="session-select" draggable aria-pressed={active} title={sessionTooltip(session, hint, colorInfo?.label)} onClick={() => onSelect(session.id)}>
-        <span className={`dot ${state}${outputActive ? ' output-active' : ''}`} aria-label={outputActive ? '终端正在输出' : hint} />
+        {state !== 'live' && <span className={`dot ${state}`} aria-label={hint} />}
         {state === 'live' && session.progress && <TerminalProgressIndicator progress={session.progress} />}
         <strong>{name}</strong><small>{folder}</small>
       </button>

@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import headless from '@xterm/headless';
 import type { Terminal } from '@xterm/xterm';
 import { suppressTerminalResponses } from '../src/client/terminalResponses.ts';
 import { isFocusReport } from '../src/client/terminalInteraction.ts';
-import { sessionLabel, sessionTooltip } from '../src/client/SessionTabs.tsx';
+import { SessionTabs, sessionLabel, sessionTooltip } from '../src/client/SessionTabs.tsx';
 
 test('浏览器不重复回答终端查询，输入模式照常更新', async () => {
   const term = new headless.Terminal({ allowProposedApi: true });
@@ -54,4 +56,40 @@ test('鼠标报告不会被当作键盘输入重新接管尺寸', async () => {
   assert(isMouseReport('\x1b[M !!'));
   assert(!isMouseReport('\x1b[A'));
   assert(!isMouseReport('hello'));
+});
+
+test('标签栏隐藏运行中绿点，仅在输出时展示顶部流光条并在异常时展示状态点', () => {
+  const base = { cwd: '/home/me/project', createdAt: '' };
+  const layout = {
+    order: ['session:live-idle', 'session:live-active', 'session:ended', 'group:g1'],
+    groups: [{ id: 'g1', name: '分组', color: 'blue' as const, collapsed: true, sessionIds: ['grouped-active'] }],
+    colors: {},
+  };
+  const render = (reachable: boolean) => renderToStaticMarkup(createElement(SessionTabs, {
+    sessions: [
+      { ...base, id: 'live-idle', name: '空闲', running: true, outputActive: false },
+      { ...base, id: 'live-active', name: '输出中', running: true, outputActive: true },
+      { ...base, id: 'ended', name: '已结束', running: false, outputActive: true },
+      { ...base, id: 'grouped-active', name: '组内输出', running: true, outputActive: true },
+    ],
+    selected: 'live-idle',
+    reachable,
+    onSelect: () => {},
+    onClose: () => {},
+    layout,
+    onLayoutChange: () => {},
+  }));
+
+  const onlineHtml = render(true);
+  assert(!onlineHtml.includes('dot live'));
+  assert(onlineHtml.includes('data-session-id="live-idle"'));
+  assert.match(onlineHtml, /class="session active"[^>]*data-session-id="live-idle"[^>]*><button class="session-select"/);
+  assert.match(onlineHtml, /class="session output-active"[^>]*data-session-id="live-active"[^>]*><span class="session-output-bar" aria-label="终端正在输出"><\/span>/);
+  assert.match(onlineHtml, /data-session-id="ended"[\s\S]*?<span class="dot ended" aria-label="会话已结束"><\/span>/);
+  assert.match(onlineHtml, /<span class="group-output" aria-label="组内终端正在输出"><\/span>/);
+
+  const offlineHtml = render(false);
+  assert(!offlineHtml.includes('session-output-bar'));
+  assert(!offlineHtml.includes('group-output'));
+  assert.match(offlineHtml, /<span class="dot offline" aria-label="状态同步已断开"><\/span>/);
 });
