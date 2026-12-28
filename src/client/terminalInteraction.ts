@@ -40,8 +40,8 @@ export function preferTextSelection(term: Terminal, forceLocal: () => boolean = 
     if (forceLocal() || term.buffer.active.viewportY < term.buffer.active.baseY) Object.defineProperty(event, mac ? 'altKey' : 'shiftKey', { value: true });
   };
   const preserveSelection = (event: MouseEvent) => {
-    // ANY 悬停报告会被当作输入，既会清空本地选区，也会把本地历史滚回底部。
-    if (!event.buttons && (term.hasSelection() || term.buffer.active.viewportY < term.buffer.active.baseY)) event.stopImmediatePropagation();
+    // ANY 悬停报告会被当作输入，既会清空本地选区，也会把本地历史滚回底部。不冒泡的事件只用于识别链接。
+    if (event.bubbles && !event.buttons && (term.hasSelection() || term.buffer.active.viewportY < term.buffer.active.baseY)) event.stopImmediatePropagation();
   };
   element.addEventListener('mousedown', selectHistory, true);
   element.addEventListener('mousemove', preserveSelection, true);

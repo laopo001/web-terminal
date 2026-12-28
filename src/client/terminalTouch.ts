@@ -2,6 +2,7 @@ import type { Terminal } from '@xterm/xterm';
 import { arrowSequence } from './terminalKeys';
 import type { InteractionMode } from './clientSettings';
 import { SCROLL_SENSITIVITY } from './terminalInteraction';
+import type { LinkHit } from './linkClicks';
 
 type Gesture = {
   id: number; x: number; y: number; lastX: number; lastY: number; remainder: number; startedAt: number;
@@ -18,13 +19,17 @@ export function enableTouchInteraction(term: Terminal, options: {
   onCancelCopy?: () => void;
   sendScrollInput: (data: string) => void;
   copyText: (text: string) => void;
+  /** 点按处的链接；forward 把这次点按交给 CLI，CLI 没有接管鼠标时不提供。 */
+  linkAt: (x: number, y: number) => LinkHit | undefined;
+  openLink: (link: LinkHit, forward?: () => void) => void;
+  forwardMouse: (fire: () => void) => void;
 }) {
   const element = term.element!, document = element.ownerDocument, window = document.defaultView!;
   const oldAction = element.style.touchAction;
   const updateAction = () => { element.style.touchAction = options.copyMode() ? 'pinch-zoom' : 'pan-x pinch-zoom'; };
   updateAction();
   let gesture: Gesture | undefined;
-  let ownedSelection = false, replayingTap = false, lastPointerType = '';
+  let ownedSelection = false, replayingTap = false, openedLink = false, lastPointerType = '';
   const touches = new Set<number>();
   const startHandle = document.createElement('button'), endHandle = document.createElement('button');
   for (const [button, edge, label] of [[startHandle, 'start', '调整选区起点'], [endHandle, 'end', '调整选区终点']] as const) {
@@ -43,7 +48,7 @@ export function enableTouchInteraction(term: Terminal, options: {
   const hide = () => { startHandle.hidden = endHandle.hidden = actions.hidden = true; };
   const dispatchMouse = (type: string, x: number, y: number, buttons: number) => {
     replayingTap = true;
-    try { screen().dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, detail: 1, button: 0, buttons, clientX: x, clientY: y })); }
+    try { options.forwardMouse(() => screen().dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, detail: 1, button: 0, buttons, clientX: x, clientY: y }))); }
     finally { replayingTap = false; }
   };
   const stopGesture = () => {
@@ -171,18 +176,26 @@ export function enableTouchInteraction(term: Terminal, options: {
     if (!tap) return;
     if (ownedSelection) { clear(); return; }
     // 只回放一次短按；浏览器随后生成的兼容鼠标事件由下面的 guard 拦截。
-    dispatchMouse('mousedown', event.clientX, event.clientY, 1);
-    dispatchMouse('mouseup', event.clientX, event.clientY, 0);
+    const { clientX, clientY } = event;
+    const replay = () => { dispatchMouse('mousedown', clientX, clientY, 1); dispatchMouse('mouseup', clientX, clientY, 0); };
+    const link = options.linkAt(clientX, clientY);
+    if (!link) { replay(); return; }
+    const reported = term.modes.mouseTrackingMode !== 'none' && options.selectionMode?.() !== 'local' && term.buffer.active.viewportY >= term.buffer.active.baseY;
+    openedLink = true;
+    options.openLink(link, reported ? replay : undefined);
   };
   const cancelPointer = (event: PointerEvent) => { touches.delete(event.pointerId); if (gesture?.id === event.pointerId) stopGesture(); };
   const guardMouse = (event: MouseEvent) => {
-    if (replayingTap || (event.type === 'click' && (event.target as Element).closest('.terminal-touch-actions'))) return;
+    if (replayingTap || !event.bubbles || (event.type === 'click' && (event.target as Element).closest('.terminal-touch-actions'))) return;
     const compatibility = (event as MouseEvent & { sourceCapabilities?: { firesTouchEvents: boolean } }).sourceCapabilities?.firesTouchEvents;
     if (compatibility || lastPointerType === 'touch' || (event.target as Element).closest('.terminal-selection-handle,.terminal-touch-actions')) { event.preventDefault(); event.stopImmediatePropagation(); }
   };
   const guardTouch = (event: TouchEvent) => {
     if ((event.target as Element).closest('.terminal-touch-actions')) return;
     event.stopImmediatePropagation();
+    if (event.type === 'touchstart') openedLink = false;
+    // 弹窗已打开，阻止随后的 click 落到弹窗按钮或遮罩上。
+    if (event.type === 'touchend' && openedLink) { openedLink = false; event.preventDefault(); }
     if (event.touches.length > 1) { clear(); return; }
     if (gesture && !['pending', 'scroll-x'].includes(gesture.mode)) event.preventDefault();
   };

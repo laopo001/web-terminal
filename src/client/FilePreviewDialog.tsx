@@ -1,8 +1,8 @@
 import { useEffect, useRef } from 'react';
 import type { FilePreview } from './api';
 
-export function FilePreviewDialog({ preview, onClose, onCopy, onDownload }: {
-  preview: FilePreview; onClose: () => void; onCopy: () => void; onDownload: () => void;
+export function FilePreviewDialog({ preview, onClose, onCopy, onDownload, onForward }: {
+  preview: FilePreview; onClose: () => void; onCopy: () => void; onDownload: () => void; onForward?: () => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => { const dialog = ref.current!; dialog.showModal(); return () => dialog.close(); }, []);
@@ -21,6 +21,6 @@ export function FilePreviewDialog({ preview, onClose, onCopy, onDownload }: {
       {!loading && !error && url && <img src={url} alt={file.name} />}
       {!loading && !error && text === undefined && !url && <p>此文件暂不支持直接预览，可下载查看。</p>}
     </div>
-    <footer><span>{(file.size / 1024).toFixed(1)} KB</span>{file.path && <button onClick={onCopy}>复制路径</button>}<button className="primary" disabled={loading} onClick={onDownload}>下载文件</button></footer>
+    <footer><span>{(file.size / 1024).toFixed(1)} KB</span>{onForward && <button title="把这次点击发给终端里的程序" onClick={onForward}>交给程序</button>}{file.path && <button onClick={onCopy}>复制路径</button>}<button className="primary" disabled={loading} onClick={onDownload}>下载文件</button></footer>
   </dialog>;
 }

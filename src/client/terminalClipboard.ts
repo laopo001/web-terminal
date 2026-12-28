@@ -8,7 +8,8 @@ export async function writeClipboardText(text: string): Promise<void> {
   const field = document.createElement('textarea');
   field.value = text; field.readOnly = true; field.setAttribute('aria-label', '待复制文字');
   field.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;font-size:16px';
-  document.body.append(field);
+  // 模态弹窗之外的元素无法聚焦，弹窗打开时放在弹窗内。
+  (document.querySelector('dialog:modal') ?? document.body).append(field);
   try {
     field.focus({ preventScroll: true }); field.select(); field.setSelectionRange(0, text.length);
     if (!document.execCommand('copy')) throw new Error('浏览器不允许复制，请使用 HTTPS 或允许剪贴板访问');

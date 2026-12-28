@@ -7,6 +7,8 @@ import { parseExternalUrl } from '../shared/externalUrl';
 import { isImagePath, isTextPath, quoteForShell, type FilePosition } from './paths';
 import { api, fileBlob, blobUrl, errorText, UnauthorizedError, urlFor } from './api';
 import { createOscLinkHandler, terminalLinkProvider } from './links';
+import { createLinkClicks } from './linkClicks';
+import { LinkDialog } from './LinkDialog';
 import { MOBILE_TERMINAL_KEYS, mobileKeySequence } from './terminalKeys';
 import { DraftInput, isDraftHistoryBoundary } from './DraftInput';
 import { appendSendHistory, loadSendHistory } from './sendHistory';
@@ -24,6 +26,8 @@ import { ConnectionBanner } from './ConnectionBanner';
 import { onReconnectRequest } from './reconnect';
 import { loadDraft, saveDraft } from './drafts';
 
+/** 触屏点按链接；forward 把这次点按交给接管鼠标的 CLI。 */
+type LinkTap = { forward?: () => void };
 type Attachment = { id: number; file: File; state: string; failed: boolean; text?: string; path?: string };
 
 const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
@@ -55,6 +59,8 @@ export const SessionPane = memo(function SessionPane({ sessionId, cwd, token, ac
   const uploadId = useRef(0);
   const receivedAttachments = useRef(new Set<string>());
   const [preview, setPreview] = useState<FilePreview | null>(null);
+  const [previewTap, setPreviewTap] = useState<LinkTap | undefined>();
+  const [link, setLink] = useState<{ url: string; tap: LinkTap } | null>(null);
   const [hover, setHover] = useState<{ file: FileInfo; url: string | null; x: number; y: number; error?: string } | null>(null);
   const [draft, setDraft] = useState(restored.text);
   const historyCursor = useRef<{ entries: string[]; index: number; draft: string } | null>(null);
@@ -106,7 +112,7 @@ export const SessionPane = memo(function SessionPane({ sessionId, cwd, token, ac
   }, [setNotice]);
   useLayoutEffect(() => { cwdRef.current = cwd; }, [cwd]);
   const revokeHover = useCallback(() => { hoverGeneration.current++; if (hoverTimer.current !== null) clearTimeout(hoverTimer.current); hoverTimer.current = null; if (hoverUrl.current) URL.revokeObjectURL(hoverUrl.current); hoverUrl.current = null; setHover(null); }, []);
-  const revokePreview = useCallback(() => { previewGeneration.current++; if (previewUrl.current) URL.revokeObjectURL(previewUrl.current); previewUrl.current = null; setPreview(null); }, []);
+  const revokePreview = useCallback(() => { previewGeneration.current++; if (previewUrl.current) URL.revokeObjectURL(previewUrl.current); previewUrl.current = null; setPreview(null); setPreviewTap(undefined); }, []);
   const handleApiError = useCallback((error: unknown, message: string) => { if (error instanceof UnauthorizedError) logout(); else setNotice(`${message}：${errorText(error)}`); }, [logout, setNotice]);
   const inspect = useCallback(async (path: string, base: string, target: 'hover' | 'preview', point?: { x: number; y: number }, line?: number) => {
     const id = sessionId, key = token;
@@ -144,19 +150,20 @@ export const SessionPane = memo(function SessionPane({ sessionId, cwd, token, ac
       }
     } catch (error) { if (!mounted.current) return; if (error instanceof UnauthorizedError) { logout(); return; } if (target === 'preview' && mounted.current && previewGeneration.current === generation) setPreview(value => value ? { ...value, loading: false, error: errorText(error) } : null); }
   }, [sessionId, token, logout, setNotice]);
-  const activatePath = useCallback(async (path: string, base: string, position?: FilePosition) => {
+  const activatePath = useCallback(async (path: string, base: string, position?: FilePosition, tap?: LinkTap) => {
     revokeHover();
-    if (!isVsCodeEmbed()) { await inspect(path, base, 'preview', undefined, position?.line); return; }
+    if (!isVsCodeEmbed()) { setPreviewTap(tap); await inspect(path, base, 'preview', undefined, position?.line); return; }
     try {
       const file = await api<FileInfo>(token, urlFor(sessionId, 'meta', path, base || undefined));
       if (mounted.current && activeRef.current) window.parent.postMessage({ type: 'web-terminal:open-file', path: file.path, ...position }, '*');
     } catch (error) { handleApiError(error, '打开文件失败'); }
   }, [sessionId, token, inspect, revokeHover, handleApiError, setNotice]);
-  const activateUrl = useCallback((url: string) => {
+  const activateUrl = useCallback((url: string, tap?: LinkTap) => {
     revokeHover();
     const parsed = parseExternalUrl(url);
     if (!parsed) { setNotice('不支持打开该协议的链接'); return; }
     if (isVsCodeEmbed()) { window.parent.postMessage({ type: 'web-terminal:open-url', url: parsed.href }, '*'); return; }
+    if (tap) { setLink({ url: parsed.href, tap }); return; }
     window.open(parsed.href, '_blank', 'noopener,noreferrer');
   }, [revokeHover, setNotice]);
 
@@ -179,14 +186,16 @@ export const SessionPane = memo(function SessionPane({ sessionId, cwd, token, ac
     const lineBases = new LineBaseTracker();
     let renderQueue = Promise.resolve();
     let liveOutput = false;
+    let tap: LinkTap | undefined;
     const linkHandlers = {
       base: (row: number): string => lineBases.get(term, row),
-      activatePath: (path: string, base: string, position?: FilePosition) => { void activatePath(path, base, position); },
-      activateUrl,
+      activatePath: (path: string, base: string, position?: FilePosition) => { void activatePath(path, base, position, tap); },
+      activateUrl: (url: string) => activateUrl(url, tap),
       hover: (path: string, base: string, point: { x: number; y: number }) => { revokeHover(); hoverTimer.current = window.setTimeout(() => { void inspect(path, base, 'hover', point); }, 300); },
       leave: revokeHover,
     };
-    const term: Terminal = new Terminal({ cursorBlink: true, scrollback: 2000, scrollSensitivity: SCROLL_SENSITIVITY, fontFamily: fontRef.current, fontSize: window.matchMedia('(hover: none) and (pointer: coarse)').matches ? 12 : 14, theme: { background: '#101821', foreground: '#d8e3e8', cursor: '#7bdfcd', selectionBackground: '#356b71aa' }, allowProposedApi: true, linkHandler: createOscLinkHandler(linkHandlers) });
+    const linkClicks = createLinkClicks();
+    const term: Terminal = new Terminal({ cursorBlink: true, scrollback: 2000, scrollSensitivity: SCROLL_SENSITIVITY, fontFamily: fontRef.current, fontSize: window.matchMedia('(hover: none) and (pointer: coarse)').matches ? 12 : 14, theme: { background: '#101821', foreground: '#d8e3e8', cursor: '#7bdfcd', selectionBackground: '#356b71aa' }, allowProposedApi: true, linkHandler: linkClicks.wrapHandler(createOscLinkHandler(linkHandlers)) });
     const responses = suppressTerminalResponses(term);
     const clipboard = enableTerminalClipboard(term, {
       canWrite: () => !disposed && liveOutput && activeRef.current && !document.hidden && document.hasFocus(),
@@ -242,9 +251,14 @@ export const SessionPane = memo(function SessionPane({ sessionId, cwd, token, ac
       onCancelCopy: () => setCopyMode(false),
       sendScrollInput: data => { if (!disposed && activeRef.current && readyRef.current && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'input', data } satisfies ClientMessage)); },
       copyText,
+      linkAt: (x, y) => links.tapAt(x, y),
+      openLink: (hit, forward) => { tap = { forward }; try { hit.open(); } finally { tap = undefined; } },
+      forwardMouse: linkClicks.forward,
     });
+    // 晚于本地选择与触屏的监听注册，先由它们决定事件归属。
+    const links = linkClicks.attach(term);
     cancelTouchRef.current = touch.cancel;
-    const linkDisposable = term.registerLinkProvider(terminalLinkProvider(term, linkHandlers));
+    const linkDisposable = term.registerLinkProvider(linkClicks.wrapProvider(terminalLinkProvider(term, linkHandlers)));
     const connect = () => {
       reconnectTimer = undefined;
       if (disposed) return;
@@ -301,7 +315,7 @@ export const SessionPane = memo(function SessionPane({ sessionId, cwd, token, ac
     };
     connect();
     const stopListening = onReconnectRequest(() => { if (reconnectTimer !== undefined) { clearTimeout(reconnectTimer); connect(); } });
-    return () => { disposed = true; stopListening(); if (reconnectTimer) clearTimeout(reconnectTimer); observer.disconnect(); if (resizeTimer) clearTimeout(resizeTimer); document.removeEventListener('visibilitychange', scheduleResize); readyRef.current = false; claimRef.current = () => {}; activateRef.current = () => {}; responses.dispose(); clipboard.dispose(); inputFocus.dispose(); updateInputFocusRef.current = () => {}; selection.dispose(); scrolling.dispose(); touch.dispose(); cancelTouchRef.current = () => {}; geometry.dispose(); inputDisposable.dispose(); linkDisposable.dispose(); ws?.close(); if (socket.current === ws) socket.current = null; term.dispose(); if (termRef.current === term) termRef.current = null; revokeHover(); revokePreview(); };
+    return () => { disposed = true; stopListening(); if (reconnectTimer) clearTimeout(reconnectTimer); observer.disconnect(); if (resizeTimer) clearTimeout(resizeTimer); document.removeEventListener('visibilitychange', scheduleResize); readyRef.current = false; claimRef.current = () => {}; activateRef.current = () => {}; responses.dispose(); clipboard.dispose(); inputFocus.dispose(); updateInputFocusRef.current = () => {}; selection.dispose(); scrolling.dispose(); touch.dispose(); links.dispose(); cancelTouchRef.current = () => {}; geometry.dispose(); inputDisposable.dispose(); linkDisposable.dispose(); ws?.close(); if (socket.current === ws) socket.current = null; term.dispose(); if (termRef.current === term) termRef.current = null; revokeHover(); revokePreview(); };
   }, [sessionId, token, inspect, activatePath, activateUrl, logout, revokeHover, revokePreview, handleApiError, setStatus, setNotice, copyText]);
 
   useEffect(() => {
@@ -435,5 +449,5 @@ export const SessionPane = memo(function SessionPane({ sessionId, cwd, token, ac
           <span className="composer-hint">Enter 发送 · Shift+Enter 换行</span>
           <button className="composer-send" title={status === '已连接' ? '发送到当前会话' : status} onClick={() => void sendDraft(true)} disabled={(!draft.trim() && !uploads.length) || sending || status !== '已连接'}>{sending ? '等待上传…' : status !== '已连接' ? '未连接' : '发送'}<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></button>
         </div>
-      </div></div></div>{preview && <FilePreviewDialog preview={preview} onClose={revokePreview} onCopy={() => void navigator.clipboard.writeText(preview.file.path).then(() => setNotice('路径已复制')).catch(error => setNotice(`复制失败：${errorText(error)}`))} onDownload={() => void download(preview.file, preview.localFile)} />}<input ref={fileInput} className="hidden" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple onChange={e => { const files = [...(e.target.files || [])]; e.target.value = ''; files.forEach(uploadFile); }} />{hover?.url && <div className="hover-card" style={{ left: Math.min(hover.x + 16, window.innerWidth - 240), top: Math.min(hover.y + 16, window.innerHeight - 220) }}><img src={hover.url} alt={hover.file.name} /><span>{hover.file.name}</span></div>}</div>;
+      </div></div></div>{preview && <FilePreviewDialog preview={preview} onClose={revokePreview} onCopy={() => void writeClipboardText(preview.file.path).then(() => setNotice('路径已复制')).catch(error => setNotice(`复制失败：${errorText(error)}`))} onDownload={() => void download(preview.file, preview.localFile)} onForward={previewTap?.forward && (() => { revokePreview(); previewTap.forward!(); })} />}{link && <LinkDialog url={link.url} onClose={() => setLink(null)} onCopy={() => { copyText(link.url); setLink(null); }} onForward={link.tap.forward && (() => { setLink(null); link.tap.forward!(); })} />}<input ref={fileInput} className="hidden" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple onChange={e => { const files = [...(e.target.files || [])]; e.target.value = ''; files.forEach(uploadFile); }} />{hover?.url && <div className="hover-card" style={{ left: Math.min(hover.x + 16, window.innerWidth - 240), top: Math.min(hover.y + 16, window.innerHeight - 220) }}><img src={hover.url} alt={hover.file.name} /><span>{hover.file.name}</span></div>}</div>;
 });
