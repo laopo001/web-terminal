@@ -6,7 +6,7 @@
 
 默认连接 `http://localhost:3840`，用 `WEB_TERMINAL_URL` 临时覆盖，或通过“连接 → 打开连接配置”修改 `client.yaml`，再选择“重新加载服务器”。配置包括 `serverUrl`、`runtime: auto` 和可选的 `cliPath`。Windows 的 auto 优先本机 CLI，其次默认 WSL；可选择 native 或 wsl。自定义远程地址只连接。
 
-“连接 → 重启后台服务”调用 CLI 重启，确认就绪后加载页面；普通 Shell 会话会结束，token 保留。外部管理的服务须通过原管理器重启。CLI 的配置、token、日志及状态默认位于 `~/.web-terminal/`。
+“连接 → 重启后台服务”调用 CLI 重启，确认就绪后加载页面；终端会话继续运行，token 保留。外部管理的服务须通过原管理器重启。CLI 的配置、token、日志及状态默认位于 `~/.web-terminal/`。
 
 token 在 Web 登录页输入，保存在 Electron 的持久 localStorage 中；客户端配置不保存凭据。
 

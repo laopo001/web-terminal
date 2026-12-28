@@ -6,9 +6,10 @@ import { randomUUID } from 'node:crypto';
 import { parse, stringify } from 'yaml';
 import { isLocalServer, probeService } from './probe.ts';
 import { delay, processStamp, stopProcess } from './process.ts';
+import { PtyHost, stopPtyHost } from '../ptyHost/client.ts';
 
 export interface ManagedState { pid: number; stamp: string; instanceId: string; url: string; config?: string }
-export interface ManageOptions { url: string; entry: string; home?: string; config?: string }
+export interface ManageOptions { url: string; entry: string; home?: string; config?: string; all?: boolean }
 
 export function servicePaths(url: string, home = process.env.WEB_TERMINAL_HOME || join(homedir(), '.web-terminal')) {
   if (!isLocalServer(url)) throw new Error('只能管理本机 HTTP 服务；远程地址请在服务器所在机器运行 web-terminal');
@@ -31,6 +32,14 @@ export async function writeState(file: string, state: ManagedState) {
   await rename(temporary, file);
 }
 
+/** 后端停止后仍在终端服务中运行的会话数。 */
+export async function keptSessions(options: ManageOptions): Promise<number> {
+  const host = await PtyHost.connect(servicePaths(options.url, options.home).directory);
+  await host?.close();
+  return host?.sessions.filter(session => !session.exited).length ?? 0;
+}
+
+/** 停止和重启只影响后端，终端会话继续运行；all 才结束全部会话。 */
 export async function manageService(action: 'start' | 'restart' | 'stop', options: ManageOptions) {
   const paths = servicePaths(options.url, options.home);
   await mkdir(paths.directory, { recursive: true, mode: 0o700 });
@@ -61,6 +70,7 @@ export async function manageService(action: 'start' | 'restart' | 'stop', option
     if (owned) await stopProcess(state.pid, state.stamp);
     else if (status.kind === 'unreachable') throw new Error(status.message);
     await rm(paths.state, { force: true });
+    if (options.all) await stopPtyHost(paths.directory);
     if (action === 'stop') return undefined;
     status = await probeService(options.url);
     if (status.kind === 'ready') return status.identity;

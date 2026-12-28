@@ -83,7 +83,7 @@ test('真实 CLI：从任意目录启动、并发复用、重启、挂起恢复�
   await mkdir('.data', { recursive: true });
   const root = await mkdtemp(resolve('.data/service-test-'));
   const output = join(root, 'dist-server/cli.js');
-  await build({ entryPoints: ['src/cli.ts'], outfile: output, bundle: true, platform: 'node', format: 'esm', target: 'node22', packages: 'external', logLevel: 'silent' });
+  await build({ entryPoints: { cli: 'src/cli.ts', 'pty-host': 'src/ptyHost/main.ts' }, outdir: join(root, 'dist-server'), splitting: true, bundle: true, platform: 'node', format: 'esm', target: 'node22', packages: 'external', logLevel: 'silent' });
   await mkdir(join(root, 'dist'));
   await writeFile(join(root, 'dist/index.html'), '<!doctype html><title>CLI package fixture</title>');
   const home = join(root, 'home');
@@ -119,7 +119,11 @@ test('真实 CLI：从任意目录启动、并发复用、重启、挂起恢复�
     const tokenBefore = parse(await readFile(customConfig, 'utf8')).token;
     assert.equal(typeof tokenBefore, 'string');
     assert.equal((await fetch(url + '/api/sessions', { headers: { Authorization: `Bearer ${tokenBefore}` } })).status, 200);
+    const sessionsApi = async (init?: RequestInit) => (await fetch(url + '/api/sessions', { ...init, headers: { Authorization: `Bearer ${tokenBefore}`, 'Content-Type': 'application/json' } })).json();
+    const session = await sessionsApi({ method: 'POST', body: '{}' });
+    const running = async () => (await sessionsApi()).find((item: { id: string }) => item.id === session.id)?.running;
     await cli('restart');
+    assert.equal(await running(), true);
     const restarted = await identity();
     assert.notEqual(restarted.instanceId, initial.instanceId);
     await assertWildcardListener(restarted.instanceId);
@@ -144,7 +148,17 @@ test('真实 CLI：从任意目录启动、并发复用、重启、挂起恢复�
     await cli('start');
     assert.notEqual((await identity()).instanceId, crashed.instanceId);
     assert.equal(parse(await readFile(customConfig, 'utf8')).token, tokenBefore);
-    await cli('stop');
+    // 后端崩溃、停止后再启动，会话都继续运行；--all 才结束。
+    assert.equal(await running(), true);
+    assert.match((await cli('stop')).stderr, /1 个终端会话仍在后台运行/);
+    await cli('start', ['--config', customConfig]);
+    assert.equal(await running(), true);
+    await assert.rejects(cli('start', ['--all']), /--all/);
+    await cli('restart', ['--all']);
+    assert.equal(await running(), false);
+    await sessionsApi({ method: 'POST', body: '{}' });
+    await cli('stop', ['--all']);
+    await assert.rejects(readFile(join(paths, 'pty-host.yaml')), /ENOENT/);
     assert.equal((await probeService(url)).kind, 'stopped');
     // VS Code 插件不传 --config；默认管理目录中的监听配置同样生效。
     await writeFile(join(home, 'config.yaml'), stringify({ host: '0.0.0.0' }));
@@ -177,7 +191,7 @@ test('真实 CLI：从任意目录启动、并发复用、重启、挂起恢复�
     assert(await processStamp(innocent.pid!));
   } finally {
     if (suspended) { try { process.kill(suspended, 'SIGCONT'); } catch {} }
-    await cli('stop').catch(() => {});
+    await cli('stop', ['--all']).catch(() => {});
     innocent?.kill();
     if (standalone && standalone.exitCode === null && standalone.signalCode === null) {
       const exited = once(standalone, 'exit');

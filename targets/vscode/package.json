@@ -3,7 +3,7 @@
   "displayName": "Web Terminal",
   "description": "Connect to and manage a Web Terminal Node.js service in VS Code.",
   "publisher": "dadigua",
-  "version": "0.1.21",
+  "version": "0.1.22",
   "main": "./extension.cjs",
   "files": ["extension.cjs", "README.md", "media/**"],
   "engines": { "vscode": "^1.96.0" },
@@ -15,7 +15,7 @@
       { "command": "webTerminal.showSidebar", "title": "Show Sidebar", "category": "Web Terminal" },
       { "command": "webTerminal.open", "title": "Open", "category": "Web Terminal", "icon": "$(open-preview)" },
       { "command": "webTerminal.reload", "title": "Reload", "category": "Web Terminal", "icon": "$(refresh)" },
-      { "command": "webTerminal.restartServer", "title": "重启后台服务（将结束普通 Shell 会话）", "category": "Web Terminal", "icon": "$(debug-restart)" },
+      { "command": "webTerminal.restartServer", "title": "重启后台服务（保留终端会话）", "category": "Web Terminal", "icon": "$(debug-restart)" },
       { "command": "webTerminal.setServerUrl", "title": "Set Server URL", "category": "Web Terminal", "icon": "$(settings-gear)" }
     ],
     "viewsContainers": {

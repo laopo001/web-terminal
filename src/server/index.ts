@@ -6,7 +6,7 @@ const runtime = await createApp(config, { dev: process.argv.includes('--dev') })
 runtime.server.listen(config.port, config.host, () => {
   console.log(`Web Terminal: http://${config.host}:${config.port}`);
   console.log(`配置和登录 token：${config.configFile}（token 字段，或 WEB_TERMINAL_TOKEN）`);
-  console.log('会话保留：进程内，支持浏览器重连');
+  console.log('会话保留：由终端服务持有，后端重启后继续运行');
 });
 runtime.server.on('error', error => { console.error(error.message); process.exit(1); });
 let closing = false;

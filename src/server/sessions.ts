@@ -2,7 +2,6 @@ import { readFileSync, writeFileSync, renameSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { parse, stringify } from 'yaml';
-import * as pty from 'node-pty';
 import type { WebSocket } from 'ws';
 import type { Config } from './config.ts';
 import type { SessionInfo, ServerMessage } from '../shared/protocol.ts';
@@ -11,18 +10,23 @@ import { parseTabLayout, reconcileTabLayout, replaceSessionTab, updateTabLayout,
 import { foregroundInfo } from './processInfo.ts';
 import { TerminalScreen } from './terminalScreen.ts';
 import { Files, HttpError } from './files.ts';
+import { PtyHost, stopPtyHost, type HostedTerminal, type TerminalEvents } from '../ptyHost/client.ts';
+import { serviceVersion } from '../shared/service.ts';
 
 /** lagging：网络跟不上输出，暂停增量，等缓冲排空后用快照追上当前画面。 */
 interface Client { cols: number; rows: number; lagging: boolean }
 interface Session {
-  info: SessionInfo; process?: pty.IPty; clients: Map<WebSocket, Client>; controller?: WebSocket; screen: TerminalScreen;
-  pendingBytes: number; pendingOutput: string[]; paused: boolean;
+  info: SessionInfo; process?: HostedTerminal; clients: Map<WebSocket, Client>; controller?: WebSocket; screen: TerminalScreen;
+  /** 画面已处理的输出位置，以及上次检查点的位置。 */
+  seq: number; checkpointSeq: number; pendingOutput: string[]; disposed: boolean;
   inputQueue: Promise<void>;
   activityTimer?: ReturnType<typeof setTimeout>;
   cwdTimer?: ReturnType<typeof setTimeout>;
 }
 const lagLimit = 1024 * 1024;
 const publishInterval = 100;
+/** 终端服务最多重放约 1 MB 输出，更早的内容由检查点代替。 */
+const checkpointInterval = 1024 * 1024;
 function deliver(ws: WebSocket, payload: string) {
   if (ws.readyState !== 1) return;
   if (ws.bufferedAmount > 4 * 1024 * 1024) { ws.close(1013, '终端输出过快，请重新连接'); return; }
@@ -39,7 +43,19 @@ export class Sessions {
   private publishTimer?: ReturnType<typeof setTimeout>;
   private publishedAt = 0;
   private published = '';
-  constructor(private config: Config, private files: Files) {
+  private host?: PtyHost;
+  private hostStarting?: Promise<PtyHost>;
+  /** 接回终端服务中仍在运行的会话后再对外提供服务。 */
+  static async open(config: Config, files: Files, hostDirectory = config.dataDir) {
+    const sessions = new Sessions(config, files, hostDirectory);
+    const host = await PtyHost.connect(hostDirectory);
+    if (!host) return sessions;
+    // 没有会话时换用当前版本；有会话时继续使用正在运行的版本。
+    if (!host.sessions.length && host.version !== serviceVersion) { await host.close(); await stopPtyHost(hostDirectory); return sessions; }
+    await sessions.resume(host);
+    return sessions;
+  }
+  private constructor(private config: Config, private files: Files, private hostDirectory: string) {
     const saved = join(config.dataDir, 'sessions.yaml');
     if (existsSync(saved)) {
       const state = parse(readFileSync(saved, 'utf8'));
@@ -61,13 +77,55 @@ export class Sessions {
     }
   }
   private makeSession(info: SessionInfo): Session {
-    const session: Session = { info, clients: new Map(), pendingBytes: 0, pendingOutput: [], paused: false, inputQueue: Promise.resolve(), screen: new TerminalScreen(
+    const session: Session = { info, clients: new Map(), seq: 0, checkpointSeq: 0, pendingOutput: [], disposed: false, inputQueue: Promise.resolve(), screen: new TerminalScreen(
       title => { if (info.title !== title) { info.title = title; this.publishSoon(); } }, data => session.process?.write(data),
       progress => {
         if (info.progress?.state === progress?.state && info.progress?.value === progress?.value) return;
         info.progress = progress; this.publishSoon();
       }) };
     return session;
+  }
+  private useHost(host: PtyHost) {
+    this.host = host;
+    host.onClose = () => {
+      this.host = undefined;
+      if (this.shuttingDown) return;
+      console.error('终端服务意外退出，会话已结束');
+      for (const session of this.entries.values()) if (session.info.running) this.ended(session, -1);
+    };
+    return host;
+  }
+  private async ensureHost() {
+    if (this.host) return this.host;
+    this.hostStarting ??= PtyHost.start(this.hostDirectory).then(host => this.useHost(host)).finally(() => { this.hostStarting = undefined; });
+    return this.hostStarting;
+  }
+  private async resume(host: PtyHost) {
+    this.useHost(host);
+    await Promise.race([host.closed, Promise.all(host.sessions.map(async hosted => {
+      let session = this.entries.get(hosted.id);
+      if (!session) {
+        // 记录未及保存时用创建信息补回，不丢下仍在运行的程序。
+        const { name, cwd, createdAt } = hosted.meta as SessionInfo;
+        session = this.makeSession({ id: hosted.id, name, cwd, createdAt, running: true, outputActive: false });
+        this.entries.set(hosted.id, session);
+      }
+      const current = session;
+      current.info.running = true;
+      await new Promise<void>((resolve, reject) => {
+        const events = this.terminalEvents(current);
+        current.process = host.attach(hosted, {
+          ...events,
+          replay: (base, entries, seq) => {
+            current.seq = current.checkpointSeq = seq;
+            void current.screen.restore(base, entries).then(() => { if (!hosted.exited) resolve(); }, reject);
+          },
+          exit: exitCode => { void events.exit(exitCode).then(resolve, reject); },
+        });
+      });
+    }))]);
+    this.tabLayout = this.tabLayout && reconcileTabLayout(this.tabLayout, [...this.entries.keys()]);
+    this.save();
   }
   private save(layout = this.tabLayout, records = [...this.entries.values()].map(s => s.info)) {
     const file = join(this.config.dataDir, 'sessions.yaml');
@@ -102,7 +160,7 @@ export class Sessions {
     const session = this.get(id);
     if (session.info.running) {
       try {
-        const foreground = await foregroundInfo(session.process!.pid, session.process!.process);
+        const foreground = await foregroundInfo(session.process!.pid, await session.process!.name());
         if (foreground.cwd) session.info.cwd = foreground.cwd;
         session.info.processName = foreground.processName;
       } catch { /* 会话结束和目录删除时使用最后已知目录 */ }
@@ -183,21 +241,26 @@ export class Sessions {
     const replaced = replaceId === undefined ? undefined : this.get(replaceId);
     if (replaced?.info.running) throw new HttpError(409, '只能重新打开已结束的会话');
     if (!replaced && this.entries.size >= 32) throw new HttpError(409, '最多保留 32 个会话，请结束不需要的会话');
+    const host = await this.ensureHost();
     const id = randomUUID();
     const info: SessionInfo = { id, name: (name as string)?.trim() || `终端 ${this.entries.size + 1}`, cwd: dir, createdAt: new Date().toISOString(), running: true, outputActive: false };
     const session = this.makeSession(info);
+    try {
+      session.process = await this.spawnTerminal(host, session, dir);
+      if (info.running) session.process.ack(session.seq);
+      else { session.process.remove(); session.process = undefined; }
+      // 等待期间列表可能已变化，再次检查。
+      if (replaced && this.entries.get(replaced.info.id) !== replaced) throw new HttpError(409, '该会话已被重新打开或关闭');
+      if (!replaced && this.entries.size >= 32) throw new HttpError(409, '最多保留 32 个会话，请结束不需要的会话');
+    } catch (error) { this.discard(session); throw error; }
     const records = [...this.entries.values()].map(entry => entry === replaced ? info : entry.info);
     if (!replaced) records.push(info);
     const layout = this.tabLayout === null ? null : reconcileTabLayout(
       replaced ? replaceSessionTab(this.tabLayout, replaced.info.id, id) : this.tabLayout, records.map(record => record.id),
     );
     try {
-      this.ensureProcess(session);
       this.save(layout, records);
-    } catch (error) {
-      session.process?.kill(); void session.screen.dispose();
-      throw error;
-    }
+    } catch (error) { this.discard(session); throw error; }
     if (replaced) {
       this.entries = new Map([...this.entries].map(([key, entry]) => entry === replaced ? [id, session] : [key, entry]));
       void this.disposeSession(replaced).catch(error => console.error('清理已替换会话失败', error));
@@ -206,46 +269,55 @@ export class Sessions {
     this.publish();
     return info;
   }
-  private spawnTerminal(command: string, args: string[], cwd: string, cols: number, rows: number) {
+  private discard(session: Session) {
+    session.disposed = true;
+    session.process?.remove(); void session.screen.dispose();
+  }
+  private spawnTerminal(host: PtyHost, session: Session, cwd: string) {
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(process.env)) if (value !== undefined && !['WEB_TERMINAL_TOKEN', 'TMUX', 'TMUX_PANE'].includes(key)) env[key] = value;
     env.TERM = 'xterm-256color'; env.COLORTERM = 'truecolor';
-    return pty.spawn(command, args, { name: 'xterm-256color', cols, rows, cwd, env });
+    const { shell } = this.config;
+    const args = /(?:^|[/\\])(?:powershell|pwsh)(?:\.exe)?$/i.test(shell) ? ['-NoLogo'] : /(?:^|[/\\])cmd(?:\.exe)?$/i.test(shell) ? ['/Q'] : ['-l'];
+    const { cols, rows } = session.screen.terminal;
+    return host.spawn(session.info.id, { file: shell, args, cwd, cols, rows, env, meta: session.info }, this.terminalEvents(session));
   }
   private dimensions(cols: number, rows: number) {
     if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols < 2 || rows < 2) throw new HttpError(400, '终端尺寸无效');
     return { cols: Math.min(500, cols), rows: Math.min(300, rows) };
   }
-  private ensureProcess(session: Session) {
-    if (session.process || !session.info.running) return;
-    const shellArgs = /(?:^|[/\\])(?:powershell|pwsh)(?:\.exe)?$/i.test(this.config.shell) ? ['-NoLogo']
-      : /(?:^|[/\\])cmd(?:\.exe)?$/i.test(this.config.shell) ? ['/Q'] : ['-l'];
-    const terminalProcess = this.spawnTerminal(this.config.shell, shellArgs, session.info.cwd, 100, 30);
-    session.process = terminalProcess;
-    terminalProcess.onData(data => {
-      if (this.shuttingDown || this.entries.get(session.info.id) !== session) return;
-      if (data) this.outputActivity(session);
-      session.pendingBytes += data.length;
-      if (!session.paused && session.pendingBytes > 256 * 1024) { session.paused = true; terminalProcess.pause(); }
-      // 已有写入在排队时只追加数据；空闲时立即写入，不给单次按键增加延迟。
-      if (session.pendingOutput.push(data) > 1) return;
-      void session.screen.write(() => session.pendingOutput.splice(0).join(''), output => {
-        this.broadcast(session, output);
-        session.pendingBytes -= output.length;
-        if (session.paused && session.pendingBytes < 64 * 1024) { session.paused = false; terminalProcess.resume(); }
-      }).catch(error => console.error('终端画面更新失败', error));
-    });
-    terminalProcess.onExit(({ exitCode }) => {
-      session.process = undefined;
-      if (this.shuttingDown || this.entries.get(session.info.id) !== session) return;
-      void session.screen.run(() => {
-        session.info.running = false; session.info.progress = undefined; this.stopActivity(session); clearTimeout(session.cwdTimer); session.cwdTimer = undefined; this.save(); this.publish();
-        for (const [ws, client] of session.clients) {
-          if (client.lagging) this.snapshot(session, ws);
-          send(ws, { type: 'exit', exitCode }); ws.close(4404, '会话已结束');
-        }
-        session.clients.clear(); session.controller = undefined;
-      });
+  private terminalEvents(session: Session) {
+    return {
+      output: (data: string) => {
+        // 停止时未处理的输出由终端服务保留，重启后重新发送。
+        if (this.shuttingDown || session.disposed) return;
+        if (data) this.outputActivity(session);
+        // 已有写入在排队时只追加数据；空闲时立即写入，不给单次按键增加延迟。
+        if (session.pendingOutput.push(data) > 1) return;
+        void session.screen.write(() => session.pendingOutput.splice(0).join(''), output => {
+          this.broadcast(session, output);
+          session.seq += output.length;
+          session.process?.ack(session.seq);
+          if (session.seq - session.checkpointSeq > checkpointInterval) this.checkpoint(session);
+        }).catch(error => console.error('终端画面更新失败', error));
+      },
+      exit: (exitCode: number) => this.ended(session, exitCode),
+    } satisfies TerminalEvents;
+  }
+  private checkpoint(session: Session) {
+    try { session.process?.checkpoint(session.seq, session.screen.checkpoint()); session.checkpointSeq = session.seq; }
+    catch { /* 控制序列尚未结束，下次输出后再试 */ }
+  }
+  private async ended(session: Session, exitCode: number) {
+    if (this.shuttingDown || session.disposed) return;
+    await session.screen.run(() => {
+      session.process?.remove(); session.process = undefined;
+      session.info.running = false; session.info.progress = undefined; this.stopActivity(session); clearTimeout(session.cwdTimer); session.cwdTimer = undefined; this.save(); this.publish();
+      for (const [ws, client] of session.clients) {
+        if (client.lagging) this.snapshot(session, ws);
+        send(ws, { type: 'exit', exitCode }); ws.close(4404, '会话已结束');
+      }
+      session.clients.clear(); session.controller = undefined;
     });
   }
   private broadcast(session: Session, data: string) {
@@ -276,7 +348,7 @@ export class Sessions {
     const term = session.screen.terminal;
     if (term.cols === cols && term.rows === rows) return;
     session.screen.resize(cols, rows);
-    session.process?.resize(cols, rows);
+    session.process?.resize(cols, rows, session.seq);
     for (const [ws, client] of session.clients) if (!client.lagging) this.snapshot(session, ws);
   }
   async attach(id: string, ws: WebSocket, cols: number, rows: number) {
@@ -355,13 +427,15 @@ export class Sessions {
     await this.disposeSession(session);
   }
   private async disposeSession(session: Session) {
+    session.disposed = true;
     this.stopActivity(session);
     clearTimeout(session.cwdTimer); session.cwdTimer = undefined;
-    session.process?.kill();
+    session.process?.remove();
     for (const ws of session.clients.keys()) ws.close(1000, '会话已结束');
     await session.screen.dispose();
     await this.files.removeUploads(session.info.id);
   }
+  /** 只断开终端服务，会话继续运行，下次启动时接回。 */
   async shutdown() {
     this.shuttingDown = true; this.save();
     clearInterval(this.refreshTimer); this.refreshTimer = undefined;
@@ -372,8 +446,8 @@ export class Sessions {
       this.stopActivity(session);
       clearTimeout(session.cwdTimer); session.cwdTimer = undefined;
       for (const ws of session.clients.keys()) ws.close(1012, '服务重启中');
-      session.process?.kill();
     }
     await Promise.all([...this.entries.values()].map(session => session.screen.dispose()));
+    await this.host?.close();
   }
 }

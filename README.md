@@ -44,11 +44,13 @@ web-terminal stop
 
 link 指向当前项目；服务端或前端源码修改后执行 `pnpm build`，再重启服务。安装命令为 `npm install -g @dadigua/web-terminal`。
 
-CLI、VS Code 插件和 `pnpm start` / `pnpm dev` 默认共用 `~/.web-terminal/config.yaml`，密码保存在其中的 `token` 字段，相对路径以配置文件所在目录为准。未配置 token 时沿用已有数据目录中的旧密码，否则自动生成；旧 token 文件保留但不再作为密码来源。CLI 的会话数据、状态和日志仍位于 `~/.web-terminal/servers/<端口>/`；源码启动默认仍使用启动目录下的 `.data/` 保存会话数据，可通过 `dataDir` 指定。可用 `--url http://localhost:3841` 选择端口、`--config /path/config.yaml` 指定配置，`--home /path/state` 指定管理目录。CLI 启动为后台进程，关闭客户端不会结束服务；重启保留 token，但结束普通 Shell 会话。
+CLI、VS Code 插件和 `pnpm start` / `pnpm dev` 默认共用 `~/.web-terminal/config.yaml`，密码保存在其中的 `token` 字段，相对路径以配置文件所在目录为准。未配置 token 时沿用已有数据目录中的旧密码，否则自动生成；旧 token 文件保留但不再作为密码来源。CLI 的会话数据、状态和日志仍位于 `~/.web-terminal/servers/<端口>/`；源码启动默认仍使用启动目录下的 `.data/` 保存会话数据，可通过 `dataDir` 指定。可用 `--url http://localhost:3841` 选择端口、`--config /path/config.yaml` 指定配置，`--home /path/state` 指定管理目录。CLI 启动为后台进程，关闭客户端不会结束服务；重启保留 token 和终端会话。
 
-CLI 只停止自己登记且启动标识匹配的进程，不接管 `pnpm start` 或 systemd 启动的外部服务。外部服务可以连接，重启时会提示使用原管理器。
+终端由独立的终端服务进程持有，网页后端只连接它。`web-terminal restart`、`stop`、后端崩溃或升级都不会结束终端里的程序；后端重新启动后恢复画面并补上期间的输出。后端停止时每个终端最多暂存约 8 MB 输出，超出后程序会等待后端恢复，不丢弃内容。结束全部会话使用 `web-terminal stop --all`（`restart --all` 结束后重新启动）；没有会话且后端已停止时，终端服务自动退出。升级后有会话时继续使用正在运行的终端服务，没有会话时在后端下次启动时换用新版；Windows 升级 npm 包前需运行 `stop --all`，否则文件被占用。从 0.1.21 及更早版本升级时，首次重启仍会结束会话；系统重启也会结束会话。`pnpm start` / `pnpm dev` 按 Ctrl+C 停止后同样保留会话，不需要时在页面中关闭标签。
 
-需要局域网访问时，在服务运行机器的 `~/.web-terminal/config.yaml` 中设置 `host: 0.0.0.0`，再运行 `web-terminal restart` 或点击 VS Code 插件的重启后台服务按钮（会结束普通 Shell 会话）。监听地址优先使用 `HOST` 环境变量，其次为配置中的 `host`；未设置时使用本机管理地址。插件的 `webTerminal.serverUrl` 保持 `http://localhost:3840`，其他设备访问 `http://服务器局域网IP:3840`；端口仍由管理 URL 决定。WSL/Windows 还需允许对应端口的局域网入站访问。
+CLI 只停止自己登记且启动标识匹配的进程，不接管 `pnpm start` 或 systemd 启动的外部服务。外部服务可以连接，重启时会提示使用原管理器。用 systemd 管理时需在服务单元中设置 `KillMode=process`，否则重启会连同终端服务一起结束。
+
+需要局域网访问时，在服务运行机器的 `~/.web-terminal/config.yaml` 中设置 `host: 0.0.0.0`，再运行 `web-terminal restart` 或点击 VS Code 插件的重启后台服务按钮。监听地址优先使用 `HOST` 环境变量，其次为配置中的 `host`；未设置时使用本机管理地址。插件的 `webTerminal.serverUrl` 保持 `http://localhost:3840`，其他设备访问 `http://服务器局域网IP:3840`；端口仍由管理 URL 决定。WSL/Windows 还需允许对应端口的局域网入站访问。
 
 ## 发布
 
@@ -60,7 +62,7 @@ CLI 只停止自己登记且启动标识匹配的进程，不接管 `pnpm start`
 2. 在终端里运行 `codex`，照常操作 CLI。 底部输入框点击“发送”或按 Enter 会写入文字并提交一次；中文输入法选词时不会提交。
 3. 粘贴截图、拖入图片，或点击工具栏的附件按钮。图片默认保存到服务器的 `~/.web-terminal/uploads/<12位短文件名>.png`（扩展名随图片格式变化，可通过 `uploadDir` 配置目录），附件区显示预览、上传状态与移除按钮；点击“发送”时，将文字与附件路径一起送入当前终端。支持多图和全部清除。
 4. 悬停图片路径查看缩略图；在浏览器中点击文件路径，弹出图片或文本预览对话框，路径带行号（如 `src/a.ts:12:5`、`src/a.ts(12,5)`）时定位到该行；可复制路径、下载文件，按 Esc 或点击遮罩关闭。Markdown、代码和 YAML 等文本按原文显示，最多 1 MiB。VS Code 内点击路径会交给编辑器打开文件并定位行列。点击 URL 会新建标签页，VS Code 内由系统浏览器打开；触屏点按 URL 先弹出对话框，显示完整地址，可打开、复制或取消。终端里的 CLI 接管鼠标时，点中链接和文件路径仍由页面处理，不再同时发给 CLI；需要交给 CLI 时，电脑按住 Alt（Mac 为 ⌘）点击，触屏在弹窗中选择“交给程序”。
-5. VS Code、Electron 和浏览器连接同一服务器并选择同一会话，就会共用一个终端；两端输入会进入同一个 Shell，当前操作的窗口控制尺寸，其他窗口按相同行列数显示。关闭浏览器不会结束会话。默认直接运行 Shell，重启 Web 服务会结束普通 Shell；点击会话的结束按钮才会终止 Shell 并删除该会话上传的图片。
+5. VS Code、Electron 和浏览器连接同一服务器并选择同一会话，就会共用一个终端；两端输入会进入同一个 Shell，当前操作的窗口控制尺寸，其他窗口按相同行列数显示。关闭浏览器不会结束会话。默认直接运行 Shell，重启 Web 服务后继续运行；点击会话的结束按钮才会终止 Shell 并删除该会话上传的图片。
 
 会话首次选中时加载终端和连接，之后切换只隐藏或显示，不重新连接；各会话独立保留草稿、滚动位置、上传和文件预览。隐藏会话继续接收输出，不抢焦点或上报尺寸；关闭会话或退出登录时释放资源。
 
@@ -85,8 +87,6 @@ ssh -N -L 3840:127.0.0.1:3840 user@server
 按需编辑 `~/.web-terminal/config.yaml` 中的监听地址、端口、默认目录和 `token`，字段示例见 `config.example.yaml`。项目目录的 `config.yaml` 不再自动读取，可通过 `WEB_TERMINAL_CONFIG` 显式指定。环境变量支持 `HOST`、`PORT`、`WEB_TERMINAL_CONFIG`、`WEB_TERMINAL_DATA_DIR`、`WEB_TERMINAL_TOKEN`。相对配置文件路径以启动目录为基准，文件内的相对目录以配置文件所在目录为基准。
 
 登录者拥有服务运行用户的终端权限。配置文件包含登录 token，会话数据目录包含会话元数据和上传文件，不应提交到 Git。
-
-需要时在终端里手动运行 `tmux`，再运行其他命令；Web 服务重启后可新建终端并执行 `tmux attach`。
 
 ## 当前验证
 

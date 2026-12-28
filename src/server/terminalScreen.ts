@@ -2,6 +2,7 @@ import { EscapeTail } from './escapeTail.ts';
 import headless from '@xterm/headless';
 import serialize from '@xterm/addon-serialize';
 import type { TerminalProgress } from '../shared/protocol.ts';
+import type { Checkpoint, JournalEntry } from '../ptyHost/protocol.ts';
 
 /** 当前画面是恢复依据，原始输出仅在连接期间增量传输。 */
 export class TerminalScreen {
@@ -14,9 +15,13 @@ export class TerminalScreen {
   private mouseEncoding = 0;
   private margins: [number, number] = [1, 30];
   private progress?: TerminalProgress;
-  constructor(onTitle: (title: string) => void, onResponse: (data: string) => void, onProgress: (progress: TerminalProgress | undefined) => void = () => {}) {
+  private title = '';
+  private restoring = false;
+  constructor(onTitle: (title: string) => void, respond: (data: string) => void, onProgress: (progress: TerminalProgress | undefined) => void = () => {}) {
+    // 重放时程序早已收到过应答，再次应答会变成多余的键盘输入。
+    const onResponse = (data: string) => { if (!this.restoring) respond(data); };
     this.terminal.loadAddon(this.serializer);
-    this.terminal.onTitleChange(title => onTitle(title.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 512)));
+    this.terminal.onTitleChange(title => { this.title = title.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 512); onTitle(this.title); });
     this.terminal.onData(onResponse);
     const setProgress = (progress: TerminalProgress | undefined) => { this.progress = progress; onProgress(progress); };
     this.terminal.parser.registerOscHandler(9, data => {
@@ -61,6 +66,29 @@ export class TerminalScreen {
       const data = typeof source === 'string' ? source : source();
       this.terminal.write(data, () => { try { this.tail.push(data); after(data); resolve(); } catch (error) { reject(error); } });
     }));
+  }
+  /** 后端重启后重建画面：先恢复检查点，再按原顺序重放之后的输出和尺寸变化。 */
+  restore(base: Checkpoint, entries: JournalEntry[]) {
+    return this.run(async () => {
+      const write = async (data: string) => { if (data) { await new Promise<void>(resolve => this.terminal.write(data, resolve)); this.tail.push(data); } };
+      this.restoring = true;
+      try {
+        this.resize(base.cols, base.rows);
+        await write(base.data);
+        let pending: string[] = [];
+        for (const entry of entries) {
+          if ('data' in entry) { pending.push(entry.data); continue; }
+          await write(pending.join('')); pending = [];
+          this.resize(entry.cols, entry.rows);
+        }
+        await write(pending.join(''));
+      } finally { this.restoring = false; }
+    });
+  }
+  /** 可独立重建当前画面、标题和进度的数据；控制序列过长而未结束时抛出。 */
+  checkpoint(): Checkpoint {
+    const { cols, rows, data } = this.snapshot();
+    return { cols, rows, data: (this.title ? `\x1b]2;${this.title}\x1b\\` : '') + (this.progress ? `\x1b]9;4;${this.progress.state};${this.progress.value}\x1b\\` : '') + data };
   }
   resize(cols: number, rows: number) {
     this.terminal.resize(cols, rows); this.margins = [1, rows];

@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { maxMessageBytes } from '../shared/protocol.ts';
 import { serviceName, serviceProtocol, serviceVersion } from '../shared/service.ts';
 
-export async function createApp(config: Config, options: { dev?: boolean; staticFiles?: boolean; staticDir?: string; instanceId?: string; managed?: boolean } = {}) {
+export async function createApp(config: Config, options: { dev?: boolean; staticFiles?: boolean; staticDir?: string; instanceId?: string; managed?: boolean; ptyHostDir?: string } = {}) {
   mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
   const app = express();
   const instanceId = randomUUID();
@@ -25,7 +25,7 @@ export async function createApp(config: Config, options: { dev?: boolean; static
   const server = createServer(app);
   const files = new Files(config);
   await files.directory(config.defaultCwd);
-  const sessions = new Sessions(config, files);
+  const sessions = await Sessions.open(config, files, options.ptyHostDir);
   const uploadDir = join(config.dataDir, 'staging');
   mkdirSync(uploadDir, { recursive: true, mode: 0o700 });
   const upload = multer({ dest: uploadDir, limits: { fileSize: config.maxUploadBytes, files: 1, fields: 0 } });

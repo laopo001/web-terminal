@@ -73,7 +73,7 @@ function createWindow() {
     ...(process.platform === 'darwin' ? [{ role: 'appMenu' as const }] : []),
     { label: '连接', submenu: [
       { label: '重新加载服务器', accelerator: process.platform === 'darwin' ? 'Cmd+R' : 'Ctrl+Shift+R', click: () => { void loadServer(); } },
-      { id: 'restart-server', label: '重启后台服务（将结束普通 Shell 会话）', click: () => { void loadServer('restart'); } },
+      { id: 'restart-server', label: '重启后台服务（保留终端会话）', click: () => { void loadServer('restart'); } },
       { label: '打开连接配置', click: () => { void shell.openPath(join(app.getPath('userData'), 'client.yaml')); } },
       { type: 'separator' }, { role: 'quit', label: '退出' },
     ] },

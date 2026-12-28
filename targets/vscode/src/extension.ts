@@ -37,7 +37,7 @@ async function restartServer(): Promise<void> {
     const { url, options } = serviceSettings();
     const confirm = await vscode.window.showWarningMessage(
       '确定重启 Web Terminal 后台服务？',
-      { modal: true, detail: `服务地址：${url}\n重启会结束所有普通 Shell 会话及其中运行的程序，访问令牌会保留。` },
+      { modal: true, detail: `服务地址：${url}\n终端会话及其中运行的程序会继续运行，访问令牌会保留。\n从 0.1.21 及更早版本升级时，本次重启仍会结束会话。` },
       '重启服务',
     );
     if (confirm !== '重启服务') return;

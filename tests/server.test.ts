@@ -1,6 +1,6 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFile, mkdtemp, mkdir, rm, writeFile, symlink, stat } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, mkdir, rm, writeFile, symlink, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname, basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -26,7 +26,8 @@ async function fixture() {
   const url = () => `http://127.0.0.1:${(runtime.server.address() as { port: number }).port}`;
   const api = (path: string, init: RequestInit = {}) => fetch(url() + path, { ...init, headers: { Authorization: `Bearer ${config.token}`, ...init.headers } });
   return { root, workspace, config, api, url, get runtime() { return runtime; },
-    async restart() { await runtime.close(); runtime = await createApp(config, { staticFiles: false }); await listen(); },
+    async reopen() { runtime = await createApp(config, { staticFiles: false }); await listen(); },
+    async restart() { await runtime.close(); await this.reopen(); },
     async close() { for (const s of await runtime.sessions.list()) await runtime.sessions.remove(s.id); await runtime.close(); await rm(root, { recursive: true, force: true }); }
   };
 }
@@ -49,6 +50,10 @@ async function connect(url: string, token: string, id: string, cols = 100, rows 
     }
   };
 }
+const until = async (check: () => boolean | Promise<boolean>, message: string, timeout = 10000) => {
+  const deadline = Date.now() + timeout;
+  while (!await check()) { if (Date.now() > deadline) throw new Error(message); await new Promise(resolve => setTimeout(resolve, 25)); }
+};
 async function watchSessions(url: string, token: string) {
   const ws = new WebSocket(url.replace('http', 'ws') + '/ws');
   const updates: any[][] = [];
@@ -114,6 +119,10 @@ test('服务端导入旧标签布局，同步多端操作，并在重开和重�
     assert.deepEqual(left.layout, synced);
     assert.deepEqual(right.layout, synced);
 
+    // 会话跨重启继续运行，需先退出才能重新打开。
+    const running = await connect(f.url(), f.config.token, first); sockets.push(running.ws);
+    running.send('exit\r');
+    await right.waitFor(list => list.some(s => s.id === first && !s.running));
     const reopened = await create({ replaceId: first });
     const inherited = { ...synced, groups: [{ ...group, sessionIds: [reopened] }], colors: { [reopened]: 'pink', [second]: 'green' } };
     await right.waitFor((list, layout) => !list.some(s => s.id === first) && layout?.colors?.[reopened] === 'pink');
@@ -193,7 +202,7 @@ test('原生进度独立于输出活动，无 PTY 客户端和重连时仍同步
   } finally { for (const socket of sockets) socket.terminate(); await f.close(); }
 });
 
-test('会话状态订阅需鉴权且不能写入终端，重启后不恢复运行或输出状态', async () => {
+test('会话状态订阅需鉴权且不能写入终端，重启后恢复标题和前台命令，不误报输出', async () => {
   const f = await fixture();
   const sockets: WebSocket[] = [];
   try {
@@ -214,7 +223,7 @@ test('会话状态订阅需鉴权且不能写入终端，重启后不恢复运�
     await f.restart();
     const restored = await watchSessions(f.url(), f.config.token); sockets.push(restored.ws);
     const info = restored.updates[0].find(s => s.id === id);
-    assert.equal(info.running, false); assert.equal(info.outputActive, false);
+    assert.equal(info.running, true); assert.equal(info.outputActive, false);
     assert.equal(info.title, '重启前标题'); assert.equal(info.processName, 'sleep');
   } finally { for (const socket of sockets) socket.terminate(); await f.close(); }
 });
@@ -288,7 +297,7 @@ test('短路径图片跨会话不覆盖，重启后按归属清理并兼容旧�
   } finally { await f.close(); }
 });
 
-test('WebSocket token 校验，真实 PTY 输入，断线重连保留 Shell、服务重启后结束', async () => {
+test('WebSocket token 校验，真实 PTY 输入，断线重连和后端重启都保留 Shell', async () => {
   const f = await fixture();
   try {
     const wrong = new WebSocket(f.url().replace('http', 'ws') + '/ws');
@@ -305,7 +314,97 @@ test('WebSocket token 校验，真实 PTY 输入，断线重连保留 Shell、�
     terminal.send("printf 'reconnect-%s\\n' \"$WT_PROBE\"\r");
     await terminal.waitFor('reconnect-7319'); terminal.ws.terminate();
     await f.restart();
-    assert.equal((await f.runtime.sessions.current(id)).running, false);
+    assert.equal((await f.runtime.sessions.current(id)).running, true);
+    terminal = await connect(f.url(), f.config.token, id);
+    assert.match(terminal.replay, /reconnect-7319/);
+    terminal.send("printf 'restart-%s\\n' \"$WT_PROBE\"\r");
+    await terminal.waitFor('restart-7319'); terminal.ws.terminate();
+  } finally { await f.close(); }
+});
+
+test('后端停止期间程序继续运行，输出在重启后补上，退出状态同步', async () => {
+  const f = await fixture();
+  const sockets: WebSocket[] = [];
+  const create = async () => (await (await f.api('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json()).id as string;
+  try {
+    const busy = await create(), exiting = await create();
+    const first = await connect(f.url(), f.config.token, busy); sockets.push(first.ws);
+    const second = await connect(f.url(), f.config.token, exiting); sockets.push(second.ws);
+    first.send('for i in 1 2 3 4 5 6; do echo tick-$i; sleep 0.15; done; touch finished; exec cat -v\r');
+    await first.waitFor('tick-1');
+    second.send('sleep 0.3; exit 3\r');
+    await new Promise(resolve => setTimeout(resolve, 100));
+    await f.runtime.close();
+    await until(() => stat(join(f.workspace, 'finished')).then(() => true, () => false), '后端停止后程序没有继续运行');
+    await f.reopen();
+    assert.equal((await f.runtime.sessions.current(exiting)).running, false);
+    const restored = await connect(f.url(), f.config.token, busy); sockets.push(restored.ws);
+    await until(() => /tick-6/.test(restored.replay + restored.output), '停机期间的输出没有补上');
+    assert.equal((restored.replay + restored.output).match(/^tick-3\r?$/gm)?.length ?? 0, 1);
+  } finally { for (const socket of sockets) socket.terminate(); await f.close(); }
+});
+
+test('重启前后画面一致，大量输出由检查点代替，已应答的终端查询不重复应答', async () => {
+  const f = await fixture();
+  const sockets: WebSocket[] = [];
+  try {
+    const { id } = await (await f.api('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json();
+    const before = await connect(f.url(), f.config.token, id, 90, 25); sockets.push(before.ws);
+    // 超过检查点间隔的彩色与中文输出，之后查询光标位置；cat -v 会显示多余的应答。
+    before.send(`for i in $(seq 40000); do printf '\\033[32m第 %d 行\\033[0m 0123456789012345678901234567890\\n' $i; done; printf '\\033]0;长输出\\a\\033[6n'; echo; echo READY-$((40+2)); exec cat -v\r`);
+    await until(() => before.output.includes('READY-42') || before.replay.includes('READY-42'), '输出未完成', 20000);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    const screen = () => { const s = f.runtime.sessions.get(id).screen; const buffer = s.terminal.buffer.active; return { title: f.runtime.sessions.get(id).info.title, cols: s.terminal.cols, rows: s.terminal.rows, x: buffer.cursorX, y: buffer.cursorY, lines: Array.from({ length: buffer.length }, (_, i) => buffer.getLine(i)!.translateToString(true)) }; };
+    const expected = screen();
+    assert(expected.lines.some(line => line.includes('第 39999 行')));
+    // 重复应答会被终端回显，画面随之变化。
+    assert.equal(expected.lines.filter(line => /\^\[\[\d+;\d+R/.test(line)).length, 1);
+    for (let i = 0; i < 2; i++) {
+      await f.restart(); assert.deepEqual(screen(), expected);
+      await new Promise(resolve => setTimeout(resolve, 300)); assert.deepEqual(screen(), expected);
+    }
+    const after = await connect(f.url(), f.config.token, id, 90, 25); sockets.push(after.ws);
+    after.send('still-alive\r'); await after.waitFor('still-alive');  } finally { for (const socket of sockets) socket.terminate(); await f.close(); }
+});
+
+test('后端停止时输出超出暂存上限，程序暂停等待，重启后内容完整', async () => {
+  const f = await fixture();
+  try {
+    const { id } = await (await f.api('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json();
+    const before = await connect(f.url(), f.config.token, id);
+    before.send('stty -echo; sleep 0.3; seq 1 3000000; touch finished; echo ALL-$((1+1))\r');
+    await new Promise(resolve => setTimeout(resolve, 100)); before.ws.terminate();
+    await f.runtime.close();
+    await new Promise(resolve => setTimeout(resolve, 2500));
+    await assert.rejects(stat(join(f.workspace, 'finished')), '超出上限后应等待后端');
+    await f.reopen();
+    const { terminal } = f.runtime.sessions.get(id).screen;
+    const lines = () => Array.from({ length: terminal.buffer.active.length }, (_, i) => terminal.buffer.active.getLine(i)!.translateToString(true));
+    await until(() => lines().includes('ALL-2'), '恢复后没有继续输出', 30000);
+    const numbers = lines().filter(line => /^\d+$/.test(line)).map(Number);
+    assert.equal(numbers.at(-1), 3000000); assert(numbers.length > 1900);
+    assert(numbers.every((value, index) => index === 0 || value === numbers[index - 1]! + 1));
+  } finally { await f.close(); }
+});
+
+test('终端服务意外退出时会话标记为结束，仍可新建；没有会话时自动退出', async () => {
+  const f = await fixture();
+  const hostPid = async () => Number(/^pid: (\d+)/m.exec(await readFile(join(f.config.dataDir, 'pty-host.yaml'), 'utf8'))![1]);
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const create = async () => (await (await f.api('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json()).id as string;
+  try {
+    const first = await create(), crashed = await hostPid();
+    assert.equal((await stat(join(f.config.dataDir, 'pty-host.yaml'))).mode & 0o777, 0o600);
+    process.kill(crashed, 'SIGKILL');
+    await until(async () => !(await f.runtime.sessions.current(first)).running, '会话没有标记为结束');
+    const second = await create(), pid = await hostPid();
+    assert.notEqual(pid, crashed);
+    assert.equal((await f.runtime.sessions.current(second)).running, true);
+    for (const id of [first, second]) await f.runtime.sessions.remove(id);
+    assert(alive(pid));
+    await f.runtime.close();
+    await until(() => !alive(pid), '没有会话时终端服务没有退出');
+    await f.reopen();
   } finally { await f.close(); }
 });
 

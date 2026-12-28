@@ -4,7 +4,7 @@
 
 打开时先检测端口和服务身份。正确的服务直接连接；本机端口未启动时查找全局 CLI 并自动启动；端口冲突、协议不兼容或启动失败会显示具体错误。没有安装时提供 npm 安装命令及复制按钮。包名为 `@dadigua/web-terminal`，命令名为 `web-terminal`；本地开发用项目根目录的 `pnpm build && npm link` 本地测试。
 
-侧栏和编辑器标题栏提供“重启后台服务”按钮，通过 CLI 重启并等待服务就绪后重新加载页面，后台挂起时仍可操作。普通 Shell 会话会结束，token 保留。外部启动的服务不会被接管，须用原管理器重启。
+侧栏和编辑器标题栏提供“重启后台服务”按钮，通过 CLI 重启并等待服务就绪后重新加载页面，后台挂起时仍可操作。终端会话继续运行，token 保留。外部启动的服务不会被接管，须用原管理器重启。
 
 默认地址 `http://localhost:3840`，用 **Web Terminal: Set Server URL** 或 `webTerminal.serverUrl` 修改。远程地址只连接，不在本机安装或启动。Remote WSL/SSH 使用扩展宿主所在机器；本机 Windows 的 `webTerminal.runtime` 默认 `auto`，优先本机 CLI，其次默认 WSL，也可显式选择 `native` 或 `wsl`。`webTerminal.cliPath` 可指定本机 CLI 绝对路径。未受信任的工作区不会自动启动服务。
 

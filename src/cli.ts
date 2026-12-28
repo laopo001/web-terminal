@@ -6,19 +6,19 @@ import { parseArgs } from 'node:util';
 import { loadConfig } from './server/config.ts';
 import { defaultServerUrl, normalizeServerUrl } from './shared/clientUrl.ts';
 import { serviceName, serviceVersion } from './shared/service.ts';
-import { manageService, servicePaths, readState, writeState } from './service/manager.ts';
+import { keptSessions, manageService, servicePaths, readState, writeState } from './service/manager.ts';
 import { processStamp } from './service/process.ts';
 import { probeService } from './service/probe.ts';
 
 async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     url: { type: 'string', default: defaultServerUrl }, home: { type: 'string' }, config: { type: 'string' },
-    version: { type: 'boolean' }, help: { type: 'boolean' }, vsix: { type: 'string' },
+    version: { type: 'boolean' }, help: { type: 'boolean' }, vsix: { type: 'string' }, all: { type: 'boolean' },
   } });
   if (values.version) { console.log(JSON.stringify({ service: serviceName, version: serviceVersion })); return; }
   const action = positionals[0] || 'start';
   if (values.help) {
-    console.log('web-terminal [start|restart|stop|status] [--url http://localhost:3840] [--config /path/config.yaml] [--home /path/state]\nweb-terminal install-vscode [--vsix /path/web-terminal.vsix]\n安装自带插件到已检测到的 VS Code Stable/Insiders；WSL 下同时安装 Windows 宿主。\n配置、token、进程状态和日志默认位于 ~/.web-terminal/。重启会结束普通 Shell 会话。'); return;
+    console.log('web-terminal [start|restart|stop|status] [--url http://localhost:3840] [--config /path/config.yaml] [--home /path/state]\nweb-terminal stop --all    停止服务并结束全部终端会话（restart 同样支持 --all）\nweb-terminal install-vscode [--vsix /path/web-terminal.vsix]\n安装自带插件到已检测到的 VS Code Stable/Insiders；WSL 下同时安装 Windows 宿主。\n配置、token、进程状态和日志默认位于 ~/.web-terminal/。restart 和 stop 只影响网页后端，终端会话及其中的程序继续运行。'); return;
   }
   if (action === 'install-vscode') {
     const { installVSCodeExtension } = await import('./vscodeInstaller.ts');
@@ -29,9 +29,13 @@ async function main() {
   if (values.vsix) throw new Error('--vsix 仅用于 install-vscode');
   const url = normalizeServerUrl(values.url!);
   if (action === 'status') { console.log(JSON.stringify(await probeService(url))); return; }
+  if (values.all && !['stop', 'restart'].includes(action)) throw new Error('--all 仅用于 stop 和 restart');
   if (action !== 'serve') {
     if (!['start', 'restart', 'stop'].includes(action)) throw new Error(`未知命令：${action}`);
-    const identity = await manageService(action as 'start' | 'restart' | 'stop', { url, entry: fileURLToPath(import.meta.url), home: values.home, config: values.config });
+    const options = { url, entry: fileURLToPath(import.meta.url), home: values.home, config: values.config, all: values.all };
+    const identity = await manageService(action as 'start' | 'restart' | 'stop', options);
+    const kept = action === 'stop' && !values.all ? await keptSessions(options) : 0;
+    if (kept) console.error(`${kept} 个终端会话仍在后台运行，下次启动后可继续使用；全部结束请运行 web-terminal stop --all`);
     console.log(JSON.stringify({ ok: true, url, identity })); return;
   }
   const paths = servicePaths(url, values.home);
@@ -48,7 +52,7 @@ async function main() {
   config.port = Number(new URL(url).port || 80);
   const instanceId = randomUUID();
   const { createApp } = await import('./server/app.ts');
-  const runtime = await createApp(config, { managed: true, instanceId, staticDir: fileURLToPath(new URL('../dist/', import.meta.url)) });
+  const runtime = await createApp(config, { managed: true, instanceId, ptyHostDir: paths.directory, staticDir: fileURLToPath(new URL('../dist/', import.meta.url)) });
   const stamp = await processStamp(process.pid);
   if (!stamp) throw new Error('无法取得进程启动标识，拒绝启动不可安全管理的后台');
   await new Promise<void>((done, reject) => { runtime.server.once('error', reject); runtime.server.listen(config.port, config.host, done); });
