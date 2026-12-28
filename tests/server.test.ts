@@ -1,6 +1,6 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, writeFile, symlink, stat } from 'node:fs/promises';
+import { appendFile, mkdtemp, mkdir, rm, writeFile, symlink, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname, basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -10,6 +10,11 @@ import sharp from 'sharp';
 import { createApp } from '../src/server/app.ts';
 import type { Config } from '../src/server/config.ts';
 import type { TabLayout } from '../src/shared/tabLayout.ts';
+
+// 使用空的 HOME，避免本机 .bashrc（ble.sh、提示符插件等）改写输入输出而影响结果。
+const home = await mkdtemp(join(tmpdir(), 'web-terminal-home-'));
+process.env.HOME = home;
+after(() => rm(home, { recursive: true, force: true }));
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'web-terminal-test-'));
@@ -418,4 +423,107 @@ test('cd 到其他目录并运行前台子进程时，实时同步 cwd 且相对
     const sharedNew = await f.api(endpoint + 'content?path=shared.txt');
     assert.equal(await sharedNew.text(), 'shared-b');
   } finally { for (const socket of sockets) socket.terminate(); await f.close(); }
+});
+
+test('大量输出合并推送且内容完整有序，跟不上的客户端不断线并用快照追上', async () => {
+  const f = await fixture();
+  const sockets: WebSocket[] = [];
+  try {
+    const { id } = await (await f.api('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json();
+    const fast = await connect(f.url(), f.config.token, id); sockets.push(fast.ws);
+    const slow = await connect(f.url(), f.config.token, id); sockets.push(slow.ws);
+    let closed = false;
+    slow.ws.on('close', () => { closed = true; });
+    const until = async (done: () => boolean, message: string) => {
+      const deadline = Date.now() + 30_000;
+      while (!done()) { assert(Date.now() < deadline, message); await new Promise(r => setTimeout(r, 20)); }
+    };
+    slow.ws.pause();
+    fast.send("seq -f 'line-%.0f-padding-padding-padding' 400000; echo FIN_$((40+2))\r");
+    await until(() => fast.output.includes('FIN_42'), '输出没有完成');
+    const lines = [...fast.output.matchAll(/line-(\d+)-/g)].map(match => Number(match[1]));
+    assert.equal(lines.length, 400000);
+    assert(lines.every((value, index) => value === index + 1));
+    const client = [...f.runtime.sessions.get(id).clients.values()][1]!;
+    assert.equal(client.lagging, true);
+    slow.ws.resume();
+    await until(() => slow.replay.includes('FIN_42'), '慢客户端没有收到追赶快照');
+    assert.equal(closed, false); assert.equal(client.lagging, false);
+    slow.send("echo AGAIN_$((1+1))\r");
+    await slow.waitFor('AGAIN_2');
+  } finally { for (const socket of sockets) socket.terminate(); await f.close(); }
+});
+
+test('标题动画合并推送，最终状态不丢失', async () => {
+  const f = await fixture();
+  const sockets: WebSocket[] = [];
+  try {
+    const { id } = await (await f.api('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json();
+    const observer = await watchSessions(f.url(), f.config.token); sockets.push(observer.ws);
+    const terminal = await connect(f.url(), f.config.token, id); sockets.push(terminal.ws);
+    observer.updates.length = 0;
+    terminal.send("for i in $(seq 100); do printf '\\033]2;frame-%s\\007' $i; sleep .01; done\r");
+    await observer.waitFor(list => list.some(s => s.id === id && s.title === 'frame-100'));
+    const titles = new Set(observer.updates.map(list => list.find(s => s.id === id).title));
+    assert(titles.size < 60, `推送了 ${titles.size} 个标题`);
+  } finally { for (const socket of sockets) socket.terminate(); await f.close(); }
+});
+
+test('WebSocket 与 HTTP 共用登录失败限制', async () => {
+  const f = await fixture();
+  try {
+    const attempt = async (token: string) => {
+      const ws = new WebSocket(f.url().replace('http', 'ws') + '/ws');
+      await once(ws, 'open');
+      ws.send(JSON.stringify({ type: 'auth', protocol: 2, token, scope: 'sessions' }));
+      const [code] = await once(ws, 'close');
+      return code;
+    };
+    for (let i = 0; i < 30; i++) assert.equal(await attempt('wrong'), 4401);
+    // 1013 会退避重连；不能用 4401，否则客户端会清除有效 token。
+    assert.equal(await attempt(f.config.token), 1013);
+    assert.equal((await f.api('/api/auth')).status, 429);
+  } finally { await f.close(); }
+});
+
+test('下载空文件和仍在增长的文件，错误信息区分会话与文件', async () => {
+  const f = await fixture();
+  try {
+    const { id } = await (await f.api('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json();
+    const content = (path: string) => f.api(`/api/sessions/${id}/files/content?path=${path}`);
+    await writeFile(join(f.workspace, 'empty.txt'), '');
+    const empty = await content('empty.txt');
+    assert.equal(empty.status, 200); assert.equal(await empty.text(), '');
+    const log = join(f.workspace, 'grow.log'), size = 8 * 1024 * 1024;
+    await writeFile(log, Buffer.alloc(size, 'a'));
+    const growing = await content('grow.log');
+    await appendFile(log, Buffer.alloc(1024 * 1024, 'b'));
+    const body = await growing.text();
+    assert.equal(body.length, size); assert(!body.includes('b'));
+    assert.deepEqual(await (await f.api(`/api/sessions/${randomUUID()}/files/meta?path=a`)).json(), { error: '会话不存在' });
+    assert.deepEqual(await (await f.api(`/api/sessions/${id}/files/meta?path=missing`)).json(), { error: '文件或目录不存在' });
+  } finally { await f.close(); }
+});
+
+test('静态资源压缩并长期缓存，首页每次校验，缺失资源返回 404', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'web-terminal-static-'));
+  const staticDir = join(root, 'dist');
+  await mkdir(join(staticDir, 'assets'), { recursive: true });
+  await writeFile(join(staticDir, 'index.html'), '<title>首页</title>');
+  await writeFile(join(staticDir, 'assets', 'app-hash.js'), 'export {};'.repeat(1000));
+  const runtime = await createApp({ host: '127.0.0.1', port: 0, dataDir: join(root, 'data'), uploadDir: join(root, 'uploads'), token: 'token', defaultCwd: root, shell: '/bin/bash', machineId: 'static', maxUploadBytes: 1024 }, { staticDir });
+  try {
+    runtime.server.listen(0, '127.0.0.1'); await once(runtime.server, 'listening');
+    const url = `http://127.0.0.1:${(runtime.server.address() as { port: number }).port}`;
+    const asset = await fetch(url + '/assets/app-hash.js');
+    assert.equal(asset.headers.get('content-encoding'), 'gzip');
+    assert.match(asset.headers.get('cache-control')!, /max-age=31536000, immutable/);
+    assert.equal((await asset.text()).length, 10000);
+    assert.equal((await fetch(url + '/assets/old-hash.js')).status, 404);
+    for (const path of ['/', '/any/route']) {
+      const page = await fetch(url + path);
+      assert.equal(page.status, 200); assert.equal(page.headers.get('cache-control'), 'public, max-age=0');
+      assert.match(await page.text(), /首页/);
+    }
+  } finally { await runtime.close(); await rm(root, { recursive: true, force: true }); }
 });

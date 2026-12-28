@@ -12,16 +12,23 @@ import { foregroundInfo } from './processInfo.ts';
 import { TerminalScreen } from './terminalScreen.ts';
 import { Files, HttpError } from './files.ts';
 
+/** lagging：网络跟不上输出，暂停增量，等缓冲排空后用快照追上当前画面。 */
+interface Client { cols: number; rows: number; lagging: boolean }
 interface Session {
-  info: SessionInfo; process?: pty.IPty; clients: Map<WebSocket, { cols: number; rows: number }>; controller?: WebSocket; screen: TerminalScreen; pendingBytes: number;
+  info: SessionInfo; process?: pty.IPty; clients: Map<WebSocket, Client>; controller?: WebSocket; screen: TerminalScreen;
+  pendingBytes: number; pendingOutput: string[]; paused: boolean;
+  inputQueue: Promise<void>;
   activityTimer?: ReturnType<typeof setTimeout>;
   cwdTimer?: ReturnType<typeof setTimeout>;
 }
-export function send(ws: WebSocket, message: ServerMessage) {
+const lagLimit = 1024 * 1024;
+const publishInterval = 100;
+function deliver(ws: WebSocket, payload: string) {
   if (ws.readyState !== 1) return;
   if (ws.bufferedAmount > 4 * 1024 * 1024) { ws.close(1013, '终端输出过快，请重新连接'); return; }
-  ws.send(JSON.stringify(message));
+  ws.send(payload);
 }
+export function send(ws: WebSocket, message: ServerMessage) { deliver(ws, JSON.stringify(message)); }
 export class Sessions {
   private entries = new Map<string, Session>();
   private tabLayout: TabLayout | null = null;
@@ -29,6 +36,9 @@ export class Sessions {
   private watchers = new Set<WebSocket>();
   private refreshTimer?: ReturnType<typeof setInterval>;
   private refreshing = false;
+  private publishTimer?: ReturnType<typeof setTimeout>;
+  private publishedAt = 0;
+  private published = '';
   constructor(private config: Config, private files: Files) {
     const saved = join(config.dataDir, 'sessions.yaml');
     if (existsSync(saved)) {
@@ -51,11 +61,11 @@ export class Sessions {
     }
   }
   private makeSession(info: SessionInfo): Session {
-    const session: Session = { info, clients: new Map(), pendingBytes: 0, screen: new TerminalScreen(
-      title => { if (info.title !== title) { info.title = title; this.publish(); } }, data => session.process?.write(data),
+    const session: Session = { info, clients: new Map(), pendingBytes: 0, pendingOutput: [], paused: false, inputQueue: Promise.resolve(), screen: new TerminalScreen(
+      title => { if (info.title !== title) { info.title = title; this.publishSoon(); } }, data => session.process?.write(data),
       progress => {
         if (info.progress?.state === progress?.state && info.progress?.value === progress?.value) return;
-        info.progress = progress; this.publish();
+        info.progress = progress; this.publishSoon();
       }) };
     return session;
   }
@@ -100,14 +110,26 @@ export class Sessions {
     return { ...session.info };
   }
   async list() { return Promise.all([...this.entries.keys()].map(id => this.current(id))); }
-  private publish(ws?: WebSocket) {
-    const message: ServerMessage = { type: 'sessions', sessions: [...this.entries.values()].map(session => ({ ...session.info })), tabLayout: this.tabLayout };
-    if (ws) send(ws, message);
-    else for (const watcher of this.watchers) send(watcher, message);
+  private state() {
+    return JSON.stringify({ type: 'sessions', sessions: [...this.entries.values()].map(session => session.info), tabLayout: this.tabLayout } satisfies ServerMessage);
+  }
+  private publish() {
+    clearTimeout(this.publishTimer); this.publishTimer = undefined;
+    if (!this.watchers.size) return;
+    this.publishedAt = Date.now();
+    this.published = this.state();
+    for (const watcher of this.watchers) deliver(watcher, this.published);
+  }
+  /** 标题动画和进度可能每秒变化数十次，合并后只推送最新状态。 */
+  private publishSoon() {
+    if (this.publishTimer || this.shuttingDown) return;
+    const wait = this.publishedAt + publishInterval - Date.now();
+    if (wait <= 0) this.publish();
+    else this.publishTimer = setTimeout(() => this.publish(), wait);
   }
   watch(ws: WebSocket) {
     this.watchers.add(ws);
-    this.publish(ws);
+    deliver(ws, this.state());
     ws.once('close', () => {
       this.watchers.delete(ws);
       if (!this.watchers.size) { clearInterval(this.refreshTimer); this.refreshTimer = undefined; }
@@ -118,7 +140,7 @@ export class Sessions {
   private async refresh() {
     if (this.refreshing || this.shuttingDown) return;
     this.refreshing = true;
-    try { await this.list(); if (!this.shuttingDown) this.publish(); }
+    try { await this.list(); if (!this.shuttingDown && this.state() !== this.published) this.publish(); }
     catch (error) { console.error('会话状态更新失败', error); }
     finally { this.refreshing = false; }
   }
@@ -204,11 +226,13 @@ export class Sessions {
       if (this.shuttingDown || this.entries.get(session.info.id) !== session) return;
       if (data) this.outputActivity(session);
       session.pendingBytes += data.length;
-      if (session.pendingBytes > 256 * 1024) terminalProcess.pause();
-      void session.screen.write(data, () => {
-        for (const ws of session.clients.keys()) send(ws, { type: 'output', data });
-        session.pendingBytes -= data.length;
-        if (session.pendingBytes < 64 * 1024) terminalProcess.resume();
+      if (!session.paused && session.pendingBytes > 256 * 1024) { session.paused = true; terminalProcess.pause(); }
+      // 已有写入在排队时只追加数据；空闲时立即写入，不给单次按键增加延迟。
+      if (session.pendingOutput.push(data) > 1) return;
+      void session.screen.write(() => session.pendingOutput.splice(0).join(''), output => {
+        this.broadcast(session, output);
+        session.pendingBytes -= output.length;
+        if (session.paused && session.pendingBytes < 64 * 1024) { session.paused = false; terminalProcess.resume(); }
       }).catch(error => console.error('终端画面更新失败', error));
     });
     terminalProcess.onExit(({ exitCode }) => {
@@ -216,10 +240,33 @@ export class Sessions {
       if (this.shuttingDown || this.entries.get(session.info.id) !== session) return;
       void session.screen.run(() => {
         session.info.running = false; session.info.progress = undefined; this.stopActivity(session); clearTimeout(session.cwdTimer); session.cwdTimer = undefined; this.save(); this.publish();
-        for (const ws of session.clients.keys()) { send(ws, { type: 'exit', exitCode }); ws.close(4404, '会话已结束'); }
+        for (const [ws, client] of session.clients) {
+          if (client.lagging) this.snapshot(session, ws);
+          send(ws, { type: 'exit', exitCode }); ws.close(4404, '会话已结束');
+        }
         session.clients.clear(); session.controller = undefined;
       });
     });
+  }
+  private broadcast(session: Session, data: string) {
+    if (!session.clients.size) return;
+    const payload = JSON.stringify({ type: 'output', data } satisfies ServerMessage);
+    for (const [ws, client] of session.clients) {
+      if (client.lagging) continue;
+      if (ws.bufferedAmount > lagLimit) { client.lagging = true; this.catchUp(session, ws, client); }
+      else deliver(ws, payload);
+    }
+  }
+  private catchUp(session: Session, ws: WebSocket, client: Client) {
+    setTimeout(() => {
+      if (ws.readyState !== 1 || session.clients.get(ws) !== client) return;
+      if (ws.bufferedAmount > 64 * 1024) { this.catchUp(session, ws, client); return; }
+      void session.screen.run(() => {
+        if (session.clients.get(ws) !== client) return;
+        client.lagging = false;
+        this.snapshot(session, ws);
+      });
+    }, 100).unref();
   }
   private snapshot(session: Session, ws: WebSocket) {
     try { send(ws, { type: 'snapshot', ...session.screen.snapshot(), controller: ws === session.controller }); }
@@ -230,7 +277,7 @@ export class Sessions {
     if (term.cols === cols && term.rows === rows) return;
     session.screen.resize(cols, rows);
     session.process?.resize(cols, rows);
-    for (const ws of session.clients.keys()) this.snapshot(session, ws);
+    for (const [ws, client] of session.clients) if (!client.lagging) this.snapshot(session, ws);
   }
   async attach(id: string, ws: WebSocket, cols: number, rows: number) {
     const session = this.get(id), size = this.dimensions(cols, rows);
@@ -252,31 +299,34 @@ export class Sessions {
       if (ws.readyState !== 1) return;
       if (!session.info.running) throw new HttpError(409, '会话已结束');
       if (!session.controller) { session.controller = ws; this.applySize(session, size.cols, size.rows); }
-      session.clients.set(ws, size);
+      session.clients.set(ws, { ...size, lagging: false });
       this.snapshot(session, ws);
       send(ws, { type: 'ready', session: session.info });
     });
   }
+  /** 输入单独排队：提交前的等待只推迟后续输入，不阻塞画面更新。 */
+  private queueInput(session: Session, operation: () => Promise<void>) {
+    session.inputQueue = session.inputQueue.then(operation).catch(error => console.error('终端输入失败', error));
+  }
   input(id: string, ws: WebSocket, data: string) {
     const session = this.get(id);
-    void session.screen.run(() => {
+    this.queueInput(session, () => session.screen.run(() => {
       if (!session.clients.has(ws)) return;
       session.process?.write(data);
       if (/[\r\n]/.test(data)) this.scheduleCwdRefresh(session);
-    });
+    }));
   }
   paste(id: string, ws: WebSocket, text: string, submit: boolean) {
     const session = this.get(id);
-    void session.screen.run(async () => {
+    this.queueInput(session, async () => {
       if (!session.clients.has(ws) || !session.process) return;
       const process = session.process;
-      process.write(pasteText(text, session.screen.terminal.modes.bracketedPasteMode));
-      if (submit) {
-        await new Promise(resolve => setTimeout(resolve, 100));
-        if (session.process === process && session.info.running) {
-          process.write('\r');
-          this.scheduleCwdRefresh(session);
-        }
+      await session.screen.run(() => process.write(pasteText(text, session.screen.terminal.modes.bracketedPasteMode)));
+      if (!submit) return;
+      await new Promise(resolve => setTimeout(resolve, 100));
+      if (session.process === process && session.info.running) {
+        process.write('\r');
+        this.scheduleCwdRefresh(session);
       }
     });
   }
@@ -284,8 +334,9 @@ export class Sessions {
     if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols < 2 || rows < 2) return;
     const session = this.get(id), size = this.dimensions(cols, rows);
     void session.screen.run(() => {
-      if (!session.clients.has(ws)) return;
-      session.clients.set(ws, size);
+      const client = session.clients.get(ws);
+      if (!client) return;
+      Object.assign(client, size);
       if (claim && session.controller !== ws) {
         session.controller = ws;
         for (const client of session.clients.keys()) send(client, { type: 'control', controller: client === ws });
@@ -314,6 +365,7 @@ export class Sessions {
   async shutdown() {
     this.shuttingDown = true; this.save();
     clearInterval(this.refreshTimer); this.refreshTimer = undefined;
+    clearTimeout(this.publishTimer); this.publishTimer = undefined;
     for (const ws of this.watchers) ws.close(1012, '服务重启中');
     this.watchers.clear();
     for (const session of this.entries.values()) {

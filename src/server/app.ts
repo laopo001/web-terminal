@@ -1,11 +1,12 @@
 import express from 'express';
+import compression from 'compression';
 import { createServer } from 'node:http';
 import { mkdirSync, chmodSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { WebSocketServer } from 'ws';
+import { WebSocketServer, type WebSocket } from 'ws';
 import multer from 'multer';
 import sharp from 'sharp';
-import { authenticate, validToken } from './auth.ts';
+import { AuthLimiter, authenticate, validToken } from './auth.ts';
 import { Files, HttpError } from './files.ts';
 import { Sessions, send } from './sessions.ts';
 import { parseTabLayoutAction } from './tabLayoutAction.ts';
@@ -37,7 +38,8 @@ export async function createApp(config: Config, options: { dev?: boolean; static
     service: serviceName, version: serviceVersion, protocol: serviceProtocol,
     instanceId: options.instanceId ?? instanceId, pid: process.pid, managed: options.managed ?? false,
   }));
-  app.use('/api', authenticate(config.token), express.json({ limit: '32kb' }));
+  const limiter = new AuthLimiter();
+  app.use('/api', authenticate(config.token, limiter), express.json({ limit: '32kb' }));
   app.get('/api/auth', (_req, res) => res.json({ ok: true }));
   app.get('/api/info', (_req, res) => res.json({ machineId: config.machineId, defaultCwd: config.defaultCwd, maxUploadBytes: config.maxUploadBytes }));
   app.get('/api/directories', async (req, res) => {
@@ -68,19 +70,23 @@ export async function createApp(config: Config, options: { dev?: boolean; static
     if (typeof req.query.path !== 'string' || (req.query.base !== undefined && typeof req.query.base !== 'string')) throw new HttpError(400, '路径参数无效');
     const result = await files.read(session.cwd, req.query.path, req.query.base as string | undefined);
     if (req.params.action === 'meta') {
-      await result.handle.close(); res.json(result.info); return;
+      try { res.json(await files.metadata(result)); } finally { await result.handle.close(); }
+      return;
     }
     if (req.query.thumbnail === '1') {
-      await result.handle.close();
+      let bytes: Buffer | undefined;
+      try { bytes = await files.imageBytes(result); } finally { await result.handle.close(); }
       if (!result.info.isImage) throw new HttpError(415, '该文件不是支持预览的图片');
-      if (!result.bytes) throw new HttpError(413, '图片过大，请下载查看');
-      const thumbnail = await sharp(result.bytes, { limitInputPixels: 64_000_000 }).rotate().resize({ width: 960, height: 720, fit: 'inside', withoutEnlargement: true }).webp({ quality: 82 }).toBuffer();
+      if (!bytes) throw new HttpError(413, '图片过大，请下载查看');
+      const thumbnail = await sharp(bytes, { limitInputPixels: 64_000_000 }).rotate().resize({ width: 960, height: 720, fit: 'inside', withoutEnlargement: true }).webp({ quality: 82 }).toBuffer();
       res.type('image/webp').send(thumbnail); return;
     }
     res.setHeader('Content-Type', result.info.mime);
     res.setHeader('Content-Length', result.info.size);
     if (req.query.download === '1' || !result.info.isImage) res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(result.info.name).replace(/'/g, '%27')}`);
-    const stream = result.handle.createReadStream({ start: 0, autoClose: true });
+    if (!result.info.size) { await result.handle.close(); res.end(); return; }
+    // 日志可能边读边增长，只发送声明的长度。
+    const stream = result.handle.createReadStream({ start: 0, end: result.info.size - 1, autoClose: true });
     res.on('close', () => stream.destroy());
     stream.on('error', () => res.destroy());
     stream.pipe(res);
@@ -96,9 +102,21 @@ export async function createApp(config: Config, options: { dev?: boolean; static
     // 同源连接；代理部署时 Host 和浏览器 Origin 应保持一致。
     const origin = req.headers.origin;
     try { if (origin && new URL(origin).host !== req.headers.host) { socket.destroy(); return; } } catch { socket.destroy(); return; }
-    wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws));
+    wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req));
   });
-  wss.on('connection', ws => {
+  // 定期探活：清理断网设备留下的连接，也避免反向代理断开空闲连接。
+  const alive = new WeakSet<WebSocket>();
+  const heartbeat = setInterval(() => {
+    for (const ws of wss.clients) {
+      if (!alive.delete(ws)) { ws.terminate(); continue; }
+      ws.ping();
+    }
+  }, 30_000);
+  heartbeat.unref();
+  wss.on('connection', (ws, req) => {
+    const address = req.socket.remoteAddress || 'unknown';
+    alive.add(ws);
+    ws.on('pong', () => alive.add(ws));
     let sessionId: string | undefined;
     let watching = false;
     const timer = setTimeout(() => ws.close(4401, '需要 token'), 5000);
@@ -110,7 +128,9 @@ export async function createApp(config: Config, options: { dev?: boolean; static
         const message = JSON.parse(raw.toString());
         if (watching) throw new Error('会话状态订阅只支持读取');
         if (!sessionId) {
-          if (message.type !== 'auth' || !validToken(message.token, config.token)) { ws.close(4401, 'token 无效'); return; }
+          if (limiter.blocked(address)) { ws.close(1013, '尝试过于频繁，请稍后再试'); return; }
+          if (message.type !== 'auth' || !validToken(message.token, config.token)) { limiter.fail(address); ws.close(4401, 'token 无效'); return; }
+          limiter.succeed(address);
           if (message.protocol !== 2) { send(ws, { type: 'error', message: '终端协议已更新，请刷新页面' }); ws.close(4406, '请刷新页面'); return; }
           if (message.scope === 'sessions') { watching = true; clearTimeout(timer); sessions.watch(ws); return; }
           if (typeof message.sessionId !== 'string') throw new Error('会话无效');
@@ -138,6 +158,9 @@ export async function createApp(config: Config, options: { dev?: boolean; static
     closeVite = () => vite.close(); app.use(vite.middlewares);
   } else if (options.staticFiles !== false) {
     const staticDir = options.staticDir || fileURLToPath(new URL('../../dist/', import.meta.url));
+    app.use(compression());
+    // 构建产物文件名带内容哈希，可长期缓存；缺失时返回 404，不回退到首页。
+    app.use('/assets', express.static(resolve(staticDir, 'assets'), { immutable: true, maxAge: '1y', fallthrough: false }));
     app.use(express.static(staticDir));
     app.get('/{*path}', (_req, res) => res.sendFile(resolve(staticDir, 'index.html')));
   }
@@ -145,11 +168,12 @@ export async function createApp(config: Config, options: { dev?: boolean; static
     if (res.headersSent) { res.destroy(); return; }
     const code = (error as NodeJS.ErrnoException)?.code;
     const status = error instanceof HttpError ? error.status : error instanceof multer.MulterError ? 413 : code === 'ENOENT' ? 404 : code === 'EACCES' ? 403 : error instanceof SyntaxError ? 400 : 500;
-    const message = status === 404 ? '文件或目录不存在' : status === 413 ? '图片超过 20 MiB 或上传格式无效' : status === 500 ? '服务处理失败，请查看服务日志' : (error as Error).message;
+    const message = error instanceof HttpError ? error.message : status === 404 ? '文件或目录不存在' : status === 413 ? '图片超过 20 MiB 或上传格式无效' : status === 500 ? '服务处理失败，请查看服务日志' : (error as Error).message;
     if (status === 500) console.error(error);
     res.status(status).json({ error: message });
   });
   return { app, server, sessions, async close() {
+    clearInterval(heartbeat);
     await sessions.shutdown();
     for (const ws of wss.clients) ws.terminate();
     wss.close();

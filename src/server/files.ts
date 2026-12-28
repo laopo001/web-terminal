@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { mkdir, readdir, open, realpath, unlink, writeFile, appendFile, readFile, rm } from 'node:fs/promises';
+import { mkdir, readdir, open, realpath, unlink, writeFile, appendFile, readFile, rm, type FileHandle } from 'node:fs/promises';
 import { resolve, basename, dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { parse, stringify } from 'yaml';
@@ -52,14 +52,21 @@ export class Files {
       await handle.read(head, 0, 16, 0);
       const mime = imageMime(head);
       const info: FileInfo = { path: canonical, name: basename(canonical), size: stat.size, mime: mime || 'application/octet-stream', isImage: !!mime };
-      if (mime && stat.size <= 50 * 1024 * 1024) {
-        const bytes = await handle.readFile();
-        const metadata = await sharp(bytes, { limitInputPixels: 64_000_000 }).metadata();
-        info.width = metadata.width; info.height = metadata.height;
-        return { handle, info, bytes };
-      }
-      return { handle, info, bytes: undefined };
+      return { handle, info };
     } catch (error) { await handle.close(); throw error; }
+  }
+  /** 整张读入内存，只在需要解码时调用；超过 50 MiB 不解码。 */
+  async imageBytes({ handle, info }: { handle: FileHandle; info: FileInfo }) {
+    if (!info.isImage || info.size > 50 * 1024 * 1024) return undefined;
+    const bytes = Buffer.alloc(info.size);
+    const { bytesRead } = await handle.read(bytes, 0, info.size, 0);
+    return bytes.subarray(0, bytesRead);
+  }
+  async metadata(file: { handle: FileHandle; info: FileInfo }): Promise<FileInfo> {
+    const bytes = await this.imageBytes(file);
+    if (!bytes) return file.info;
+    const { width, height } = await sharp(bytes, { limitInputPixels: 64_000_000 }).metadata();
+    return { ...file.info, width, height };
   }
   async upload(sessionId: string, temporary: string, originalName: string) {
     try {

@@ -55,8 +55,12 @@ export class TerminalScreen {
     this.queue = task.catch(() => {});
     return task;
   }
-  write(data: string, after: () => void) {
-    return this.run(() => new Promise<void>((resolve, reject) => this.terminal.write(data, () => { try { this.tail.push(data); after(); resolve(); } catch (error) { reject(error); } })));
+  /** 传入函数时在轮到写入那一刻才取数据，排队期间到达的输出可以合并成一次写入。 */
+  write(source: string | (() => string), after: (data: string) => void) {
+    return this.run(() => new Promise<void>((resolve, reject) => {
+      const data = typeof source === 'string' ? source : source();
+      this.terminal.write(data, () => { try { this.tail.push(data); after(data); resolve(); } catch (error) { reject(error); } });
+    }));
   }
   resize(cols: number, rows: number) {
     this.terminal.resize(cols, rows); this.margins = [1, rows];
