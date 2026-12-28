@@ -95,3 +95,28 @@ test('快照恢复鼠标编码，Codex 全屏重连后仍能识别滚轮', async
     }
   } finally { restored.dispose(); await screen.dispose(); }
 });
+
+test('快照恢复后，折行、中文与文字链接仍带完整地址，链接范围和画面不变', async () => {
+  const url = 'https://example.com/review/' + encodeURIComponent('审片') + '.html?a=1;b=2';
+  type Internal = { _core: { _oscLinkService: { getLinkData(id: number): { uri: string } | undefined } } };
+  const links = (term: headless.Terminal) => Array.from({ length: term.buffer.active.length }, (_, row) => Array.from({ length: term.cols }, (_, col) => {
+    const id = (term.buffer.active.getLine(row)!.getCell(col) as unknown as { extended: { urlId: number } }).extended.urlId;
+    return id ? (term as unknown as Internal)._core._oscLinkService.getLinkData(id)!.uri : '';
+  }));
+  const open = (uri: string) => `\x1b]8;id=x;${uri}\x1b\\`, close = '\x1b]8;;\x1b\\';
+  const screen = new TerminalScreen(() => {}, () => {});
+  const restored = new headless.Terminal({ cols: 20, rows: 5, allowProposedApi: true }), again = new TerminalScreen(() => {}, () => {});
+  try {
+    await screen.run(() => screen.resize(20, 5));
+    // 前几行滚入历史；包括 CLI 自行换行、终端自动折行、相邻的两个链接和未写完的链接。
+    await screen.write(`前 ${open(url)}${url.slice(0, 17)}${close}\r\n${open(url)}\x1b[34m${url.slice(17, 30)}${close}\x1b[m 后\r\n${open(url)}${url}${close}\r\n${open('https://a.test/')}打开${close}${open('https://b.test/')}审阅页${close} x\r\nplain\r\n${open('https://c.test/')}half`, () => {});
+    await write(restored, screen.snapshot().data);
+    assert.deepEqual(text(restored), text(screen.terminal));
+    assert.deepEqual(links(restored), links(screen.terminal));
+    assert(links(restored).flat().includes('https://b.test/')); assert.equal(links(restored)[1]![0], url);
+    await screen.write(` rest${close} end`, () => {}); await write(restored, ` rest${close} end`);
+    assert.deepEqual(links(restored), links(screen.terminal));
+    // 后端重启走检查点，链接同样保留。
+    await again.restore(screen.checkpoint(), []); assert.deepEqual(links(again.terminal), links(screen.terminal));
+  } finally { restored.dispose(); await screen.dispose(); await again.dispose(); }
+});

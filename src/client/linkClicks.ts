@@ -1,6 +1,7 @@
 import type { ILinkHandler, ILinkProvider, Terminal } from '@xterm/xterm';
 
 export type LinkHit = { open: () => void };
+const nearbyCells = [[-1, 0], [1, 0], [0, -1], [0, 1], [-2, 0], [2, 0], [-1, -1], [1, -1], [-1, 1], [1, 1], [-2, -1], [2, -1], [-2, 1], [2, 1]] as const;
 
 /** 点击链接由前端处理，不再交给接管鼠标的 CLI；Alt（Mac 为 ⌘）点击或从链接开始拖动仍交给 CLI。 */
 export function createLinkClicks() {
@@ -73,8 +74,18 @@ export function createLinkClicks() {
       element.addEventListener('mousedown', down, true);
       document.addEventListener('mousemove', move, true); document.addEventListener('mouseup', up, true);
       return {
-        /** 触屏没有悬停，点按时查询一次并清除悬停样式。 */
-        tapAt(x: number, y: number): LinkHit | undefined { const hit = linkAt(x, y); send('mouseleave', x, y); return hit; },
+        /** 触屏没有悬停，点按时查询一次并清除悬停样式；nearby 时手指偏一行或两格也算点中，由近到远取第一个。 */
+        tapAt(x: number, y: number, nearby = false): LinkHit | undefined {
+          const rect = screen().getBoundingClientRect(), width = rect.width / term.cols, height = rect.height / term.rows;
+          let hit = linkAt(x, y);
+          if (!hit && nearby) for (const [col, row] of nearbyCells) {
+            const px = x + col * width, py = y + row * height;
+            if (px < rect.left || px >= rect.right || py < rect.top || py >= rect.bottom) continue;
+            if (hit = linkAt(px, py)) break;
+          }
+          send('mouseleave', x, y);
+          return hit;
+        },
         dispose() {
           element.removeEventListener('mousedown', down, true);
           document.removeEventListener('mousemove', move, true); document.removeEventListener('mouseup', up, true);

@@ -251,7 +251,7 @@ export const SessionPane = memo(function SessionPane({ sessionId, cwd, token, ac
       onCancelCopy: () => setCopyMode(false),
       sendScrollInput: data => { if (!disposed && activeRef.current && readyRef.current && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'input', data } satisfies ClientMessage)); },
       copyText,
-      linkAt: (x, y) => links.tapAt(x, y),
+      linkAt: (x, y, nearby) => links.tapAt(x, y, nearby),
       openLink: (hit, forward) => { tap = { forward }; try { hit.open(); } finally { tap = undefined; } },
       forwardMouse: linkClicks.forward,
     });

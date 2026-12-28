@@ -1,4 +1,5 @@
 import { EscapeTail } from './escapeTail.ts';
+import { linkedTerminal } from './linkedTerminal.ts';
 import headless from '@xterm/headless';
 import serialize from '@xterm/addon-serialize';
 import type { TerminalProgress } from '../shared/protocol.ts';
@@ -9,6 +10,7 @@ export class TerminalScreen {
   readonly terminal = new headless.Terminal({ cols: 100, rows: 30, scrollback: 2000, allowProposedApi: true });
   private tail = new EscapeTail();
   private serializer = new serialize.SerializeAddon();
+  private linked = linkedTerminal(this.terminal);
   private queue = Promise.resolve();
   private closed = false;
   private cursorVisible = true;
@@ -20,7 +22,7 @@ export class TerminalScreen {
   constructor(onTitle: (title: string) => void, respond: (data: string) => void, onProgress: (progress: TerminalProgress | undefined) => void = () => {}) {
     // 重放时程序早已收到过应答，再次应答会变成多余的键盘输入。
     const onResponse = (data: string) => { if (!this.restoring) respond(data); };
-    this.terminal.loadAddon(this.serializer);
+    this.serializer.activate(this.linked.view as unknown as Parameters<typeof this.serializer.activate>[0]);
     this.terminal.onTitleChange(title => { this.title = title.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 512); onTitle(this.title); });
     this.terminal.onData(onResponse);
     const setProgress = (progress: TerminalProgress | undefined) => { this.progress = progress; onProgress(progress); };
@@ -98,7 +100,7 @@ export class TerminalScreen {
     const row = term.buffer.active.cursorY + 1 - (term.modes.originMode ? this.margins[0] - 1 : 0);
     const col = term.buffer.active.cursorX + 1;
     return { cols: term.cols, rows: term.rows,
-      data: this.serializer.serialize() + (this.mouseEncoding ? `\x1b[?${this.mouseEncoding}h` : '') + (this.margins[0] !== 1 || this.margins[1] !== term.rows ? `\x1b[${this.margins[0]};${this.margins[1]}r\x1b[${row};${col}H` : '') + `\x1b[?25${this.cursorVisible ? 'h' : 'l'}` + this.tail.value() };
+      data: this.serializer.serialize() + (this.mouseEncoding ? `\x1b[?${this.mouseEncoding}h` : '') + (this.margins[0] !== 1 || this.margins[1] !== term.rows ? `\x1b[${this.margins[0]};${this.margins[1]}r\x1b[${row};${col}H` : '') + `\x1b[?25${this.cursorVisible ? 'h' : 'l'}` + this.linked.openLink() + this.tail.value() };
   }
-  async dispose() { await this.queue; this.closed = true; this.terminal.dispose(); }
+  async dispose() { await this.queue; this.closed = true; this.serializer.dispose(); this.terminal.dispose(); }
 }

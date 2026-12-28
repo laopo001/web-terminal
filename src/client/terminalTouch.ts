@@ -19,8 +19,8 @@ export function enableTouchInteraction(term: Terminal, options: {
   onCancelCopy?: () => void;
   sendScrollInput: (data: string) => void;
   copyText: (text: string) => void;
-  /** 点按处的链接；forward 把这次点按交给 CLI，CLI 没有接管鼠标时不提供。 */
-  linkAt: (x: number, y: number) => LinkHit | undefined;
+  /** 点按处的链接，nearby 时包括手指旁边的；forward 把这次点按交给 CLI，CLI 没有接管鼠标时不提供。 */
+  linkAt: (x: number, y: number, nearby: boolean) => LinkHit | undefined;
   openLink: (link: LinkHit, forward?: () => void) => void;
   forwardMouse: (fire: () => void) => void;
 }) {
@@ -50,6 +50,13 @@ export function enableTouchInteraction(term: Terminal, options: {
     replayingTap = true;
     try { options.forwardMouse(() => screen().dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, detail: 1, button: 0, buttons, clientX: x, clientY: y }))); }
     finally { replayingTap = false; }
+  };
+  /** xterm 收到 mousedown 就会聚焦；屏蔽期间鼠标事件照常交给 CLI。 */
+  const withoutFocus = (block: boolean, fire: () => void) => {
+    const textarea = term.textarea!;
+    if (!block || document.activeElement === textarea) { fire(); return; }
+    textarea.focus = () => {};
+    try { fire(); } finally { delete (textarea as Partial<HTMLTextAreaElement>).focus; }
   };
   const stopGesture = () => {
     const current = gesture; gesture = undefined;
@@ -177,8 +184,11 @@ export function enableTouchInteraction(term: Terminal, options: {
     if (ownedSelection) { clear(); return; }
     // 只回放一次短按；浏览器随后生成的兼容鼠标事件由下面的 guard 拦截。
     const { clientX, clientY } = event;
-    const replay = () => { dispatchMouse('mousedown', clientX, clientY, 1); dispatchMouse('mouseup', clientX, clientY, 0); };
-    const link = options.linkAt(clientX, clientY);
+    const buffer = term.buffer.active;
+    // 只有点光标上一行及以下才弹出键盘；点上方的输出内容不聚焦，已在输入时保持不变。
+    const atInput = point(clientX, clientY).row >= buffer.baseY + buffer.cursorY - 1;
+    const replay = () => withoutFocus(!atInput, () => { dispatchMouse('mousedown', clientX, clientY, 1); dispatchMouse('mouseup', clientX, clientY, 0); });
+    const link = options.linkAt(clientX, clientY, !atInput);
     if (!link) { replay(); return; }
     const reported = term.modes.mouseTrackingMode !== 'none' && options.selectionMode?.() !== 'local' && term.buffer.active.viewportY >= term.buffer.active.baseY;
     openedLink = true;
