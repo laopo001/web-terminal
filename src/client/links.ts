@@ -1,6 +1,6 @@
 import type { Terminal, ILink, ILinkHandler, ILinkProvider } from '@xterm/xterm';
 import { parseFileUriPath } from '../shared/externalUrl';
-import { findLinks, isImagePath } from './paths';
+import { findLinks, isImagePath, type FilePosition } from './paths';
 
 /** Map UTF-16 string offsets to terminal cell columns, including wide and combined glyphs. */
 export function terminalLineMap(term: Terminal, first: number, last: number) {
@@ -20,7 +20,7 @@ export function terminalLineMap(term: Terminal, first: number, last: number) {
 }
 
 export interface LinkProviderHandlers {
-  activatePath: (path: string, base: string) => void;
+  activatePath: (path: string, base: string, position?: FilePosition) => void;
   activateUrl: (url: string) => void;
   hover: (path: string, base: string, point: { x: number; y: number }) => void;
   leave: () => void;
@@ -54,7 +54,7 @@ export function terminalLinkProvider(term: Terminal, handlers: LinkProviderHandl
       links.push({
         text: match.path,
         range: { start, end },
-        activate: () => handlers.activatePath(match.path, base),
+        activate: () => handlers.activatePath(match.path, base, match.line ? { line: match.line, column: match.column } : undefined),
         hover: event => {
           if (isImagePath(match.path)) handlers.hover(match.path, base, { x: event.clientX, y: event.clientY });
         },

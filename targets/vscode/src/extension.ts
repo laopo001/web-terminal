@@ -76,12 +76,14 @@ async function refresh(force = false): Promise<void> {
   await Promise.all([panelContent?.update(force), sidebarContent?.update(force)]);
 }
 
-async function receiveMessage(content: WebviewContent, message: { type?: string; path?: unknown; url?: unknown }): Promise<void> {
+async function receiveMessage(content: WebviewContent, message: { type?: string; path?: unknown; line?: unknown; column?: unknown; url?: unknown }): Promise<void> {
   content.receive(message);
   if (message?.type === 'web-terminal:open-file' && typeof message.path === 'string') {
     try {
       const path = editorFilePath(message.path, process.platform, (vscode.workspace.workspaceFolders || []).map(folder => folder.uri));
-      await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(path));
+      const position = (value: unknown) => typeof value === 'number' && Number.isInteger(value) && value > 0 ? value - 1 : 0;
+      const at = new vscode.Position(position(message.line), position(message.column));
+      await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(path), message.line ? { selection: new vscode.Range(at, at) } : undefined);
     } catch (error) { void vscode.window.showErrorMessage(`Web Terminal：打开文件失败：${error instanceof Error ? error.message : String(error)}`); }
     return;
   }

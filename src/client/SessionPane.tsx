@@ -1,9 +1,10 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import type { ClientMessage, FileInfo, ServerMessage, SessionInfo } from '../shared/protocol';
+import { maxMessageBytes, type ClientMessage, type FileInfo, type ServerMessage } from '../shared/protocol';
+import { splitInput } from '../shared/terminalInput';
 import { parseExternalUrl } from '../shared/externalUrl';
-import { isImagePath, isTextPath, quoteForShell } from './paths';
+import { isImagePath, isTextPath, quoteForShell, type FilePosition } from './paths';
 import { api, fileBlob, blobUrl, errorText, UnauthorizedError, urlFor } from './api';
 import { createOscLinkHandler, terminalLinkProvider } from './links';
 import { MOBILE_TERMINAL_KEYS, mobileKeySequence } from './terminalKeys';
@@ -19,6 +20,9 @@ import { enableTerminalClipboard, writeClipboardText } from './terminalClipboard
 import type { InteractionMode } from './clientSettings';
 import { manageTerminalInputFocus } from './inputFocus';
 import { LineBaseTracker } from './terminalLineBases';
+import { ConnectionBanner } from './ConnectionBanner';
+import { onReconnectRequest } from './reconnect';
+import { loadDraft, saveDraft } from './drafts';
 
 type Attachment = { id: number; file: File; state: string; failed: boolean; text?: string; path?: string };
 
@@ -29,13 +33,12 @@ function isVsCodeEmbed(): boolean {
 }
 
 type Props = {
-  session: SessionInfo; token: string; active: boolean; blocked: boolean; fontFamily: string; interactionMode: InteractionMode; maxUploadBytes: number;
+  sessionId: string; cwd: string; token: string; active: boolean; blocked: boolean; focusable: boolean; fontFamily: string; interactionMode: InteractionMode; maxUploadBytes: number;
   onNotice: (text: string) => void; onUnauthorized: () => void;
 };
 
-/** 首次选中后保留；隐藏只停止交互与尺寸上报，连接和画面继续更新。 */
-export function SessionPane({ session, token, active, blocked, fontFamily, interactionMode, maxUploadBytes, onNotice: setNotice, onUnauthorized: logout }: Props) {
-  const sessionId = session.id;
+/** 首次选中后保留；隐藏只停止交互与尺寸上报，连接和画面继续更新。标题等状态推送频繁，不传入本组件以免重复渲染。 */
+export const SessionPane = memo(function SessionPane({ sessionId, cwd, token, active, blocked, focusable, fontFamily, interactionMode, maxUploadBytes, onNotice: setNotice, onUnauthorized: logout }: Props) {
   const activeRef = useRef(active);
   const fontRef = useRef(fontFamily);
   useLayoutEffect(() => { fontRef.current = fontFamily; }, [fontFamily]);
@@ -43,6 +46,9 @@ export function SessionPane({ session, token, active, blocked, fontFamily, inter
   useLayoutEffect(() => { activeRef.current = active; }, [active]);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const [status, setStatus] = useState('未连接');
+  const [offline, setOffline] = useState<{ retryAt: number | null } | null>(null);
+  const lastFocus = useRef<'terminal' | 'draft'>('terminal');
+  const [restored] = useState(() => loadDraft(sessionId));
   const [uploads, renderUploads] = useState<Attachment[]>([]);
   const uploadsRef = useRef<Attachment[]>([]);
   const setUploads = (update: (items: Attachment[]) => Attachment[]) => { uploadsRef.current = update(uploadsRef.current); renderUploads(uploadsRef.current); };
@@ -50,9 +56,10 @@ export function SessionPane({ session, token, active, blocked, fontFamily, inter
   const receivedAttachments = useRef(new Set<string>());
   const [preview, setPreview] = useState<FilePreview | null>(null);
   const [hover, setHover] = useState<{ file: FileInfo; url: string | null; x: number; y: number; error?: string } | null>(null);
-  const [draft, setDraft] = useState('');
+  const [draft, setDraft] = useState(restored.text);
   const historyCursor = useRef<{ entries: string[]; index: number; draft: string } | null>(null);
   const editDraft = (value: string) => { historyCursor.current = null; setDraft(value); };
+  useEffect(() => { saveDraft(sessionId, { text: draft, attachments: uploads.map(({ file, text }) => ({ file, text })) }); }, [sessionId, draft, uploads]);
   const navigateHistory = (direction: 'up' | 'down'): boolean => {
     let cursor = historyCursor.current;
     if (!cursor) {
@@ -86,7 +93,7 @@ export function SessionPane({ session, token, active, blocked, fontFamily, inter
   const termRef = useRef<Terminal | null>(null);
   useLayoutEffect(() => { interactionModeRef.current = interactionMode; copyModeRef.current = false; updateInputFocusRef.current(); setCopyMode(false); cancelTouchRef.current(); termRef.current?.clearSelection(); }, [interactionMode]);
   useLayoutEffect(() => { copyModeRef.current = copyMode; updateInputFocusRef.current(); cancelTouchRef.current(); termRef.current?.clearSelection(); }, [copyMode]);
-  const cwdRef = useRef(session.cwd);
+  const cwdRef = useRef(cwd);
   const hoverTimer = useRef<number | null>(null);
   const hoverUrl = useRef<string | null>(null);
   const previewUrl = useRef<string | null>(null);
@@ -97,11 +104,11 @@ export function SessionPane({ session, token, active, blocked, fontFamily, inter
   const copyText = useCallback((text: string) => {
     void writeClipboardText(text).then(() => setNotice(`已复制 ${Array.from(text).length} 个字符`)).catch(error => setNotice(`复制失败：${errorText(error)}`));
   }, [setNotice]);
-  useLayoutEffect(() => { cwdRef.current = session.cwd; }, [session.cwd]);
+  useLayoutEffect(() => { cwdRef.current = cwd; }, [cwd]);
   const revokeHover = useCallback(() => { hoverGeneration.current++; if (hoverTimer.current !== null) clearTimeout(hoverTimer.current); hoverTimer.current = null; if (hoverUrl.current) URL.revokeObjectURL(hoverUrl.current); hoverUrl.current = null; setHover(null); }, []);
   const revokePreview = useCallback(() => { previewGeneration.current++; if (previewUrl.current) URL.revokeObjectURL(previewUrl.current); previewUrl.current = null; setPreview(null); }, []);
   const handleApiError = useCallback((error: unknown, message: string) => { if (error instanceof UnauthorizedError) logout(); else setNotice(`${message}：${errorText(error)}`); }, [logout, setNotice]);
-  const inspect = useCallback(async (path: string, base: string, target: 'hover' | 'preview', point?: { x: number; y: number }) => {
+  const inspect = useCallback(async (path: string, base: string, target: 'hover' | 'preview', point?: { x: number; y: number }, line?: number) => {
     const id = sessionId, key = token;
     const generation = target === 'hover' ? hoverGeneration.current : ++previewGeneration.current;
     if (!mounted.current) return;
@@ -132,17 +139,17 @@ export function SessionPane({ session, token, active, blocked, fontFamily, inter
           const text = await blob.text();
           if (!mounted.current || previewGeneration.current !== generation) return;
           if (text.includes('\0')) throw new Error('该文件含二进制内容，请下载查看');
-          setPreview({ file, url: null, text, loading: false });
+          setPreview({ file, url: null, text, loading: false, line });
         }
       }
     } catch (error) { if (!mounted.current) return; if (error instanceof UnauthorizedError) { logout(); return; } if (target === 'preview' && mounted.current && previewGeneration.current === generation) setPreview(value => value ? { ...value, loading: false, error: errorText(error) } : null); }
   }, [sessionId, token, logout, setNotice]);
-  const activatePath = useCallback(async (path: string, base: string) => {
+  const activatePath = useCallback(async (path: string, base: string, position?: FilePosition) => {
     revokeHover();
-    if (!isVsCodeEmbed()) { await inspect(path, base, 'preview'); return; }
+    if (!isVsCodeEmbed()) { await inspect(path, base, 'preview', undefined, position?.line); return; }
     try {
       const file = await api<FileInfo>(token, urlFor(sessionId, 'meta', path, base || undefined));
-      if (mounted.current && activeRef.current) window.parent.postMessage({ type: 'web-terminal:open-file', path: file.path }, '*');
+      if (mounted.current && activeRef.current) window.parent.postMessage({ type: 'web-terminal:open-file', path: file.path, ...position }, '*');
     } catch (error) { handleApiError(error, '打开文件失败'); }
   }, [sessionId, token, inspect, revokeHover, handleApiError, setNotice]);
   const activateUrl = useCallback((url: string) => {
@@ -171,11 +178,10 @@ export function SessionPane({ session, token, active, blocked, fontFamily, inter
     let disposed = false, reconnectTimer: number | undefined, retry = 0, ws: WebSocket | null = null;
     const lineBases = new LineBaseTracker();
     let renderQueue = Promise.resolve();
-    let reconnectScrollLine: number | undefined;
     let liveOutput = false;
     const linkHandlers = {
       base: (row: number): string => lineBases.get(term, row),
-      activatePath: (path: string, base: string) => { void activatePath(path, base); },
+      activatePath: (path: string, base: string, position?: FilePosition) => { void activatePath(path, base, position); },
       activateUrl,
       hover: (path: string, base: string, point: { x: number; y: number }) => { revokeHover(); hoverTimer.current = window.setTimeout(() => { void inspect(path, base, 'hover', point); }, 300); },
       leave: revokeHover,
@@ -226,7 +232,7 @@ export function SessionPane({ session, token, active, blocked, fontFamily, inter
       const terminalReport = isFocusReport(data) || isMouseReport(data);
       if (ws?.readyState === WebSocket.OPEN && readyRef.current) {
         if (!terminalReport) resize(true);
-        ws.send(JSON.stringify({ type: 'input', data } satisfies ClientMessage));
+        for (const part of splitInput(data)) ws.send(JSON.stringify({ type: 'input', data: part } satisfies ClientMessage));
       } else if (!terminalReport) setNotice('连接未就绪，输入未发送');
     };
     const inputDisposable = term.onData(send);
@@ -240,16 +246,15 @@ export function SessionPane({ session, token, active, blocked, fontFamily, inter
     cancelTouchRef.current = touch.cancel;
     const linkDisposable = term.registerLinkProvider(terminalLinkProvider(term, linkHandlers));
     const connect = () => {
+      reconnectTimer = undefined;
       if (disposed) return;
       setStatus(retry ? `重连中 · 第 ${retry} 次` : '连接中');
+      if (retry) setOffline({ retryAt: null });
       readyRef.current = false;
       ws = null; socket.current = null;
-      // 等上一条连接的写入队列排空，再重置，避免旧画面覆盖新连接。
+      // 等上一条连接的写入队列排空再连接；旧画面保留到新快照到达，断线期间仍可查看。
       term.write('', () => {
       if (disposed) return;
-      const buffer = term.buffer.active;
-      reconnectScrollLine = buffer.type === 'normal' && buffer.viewportY < buffer.baseY ? buffer.viewportY : undefined;
-      term.reset(); lineBases.clear();
       const connection = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`); ws = connection; socket.current = ws;
       ws.onopen = () => { if (disposed || ws !== connection) return; const size = activeRef.current ? dimensions() || { cols: term.cols, rows: term.rows } : { cols: term.cols, rows: term.rows }; lastSize = `${size.cols}:${size.rows}`; connection.send(JSON.stringify({ type: 'auth', protocol: 2, token, sessionId, ...size } satisfies ClientMessage)); };
       ws.onmessage = event => {
@@ -261,13 +266,12 @@ export function SessionPane({ session, token, active, blocked, fontFamily, inter
           const write = (data: string) => new Promise<void>(resolve => term.write(data, resolve));
           if (msg.type === 'snapshot') {
             const buffer = term.buffer.active;
-            const scrollLine = reconnectScrollLine ?? (buffer.type === 'normal' && buffer.viewportY < buffer.baseY ? buffer.viewportY : undefined);
-            reconnectScrollLine = undefined;
+            const scrollLine = buffer.type === 'normal' && buffer.viewportY < buffer.baseY ? buffer.viewportY : undefined;
             term.reset(); term.resize(msg.cols, msg.rows); lineBases.clear();
             await write(msg.data);
             if (scrollLine !== undefined && term.buffer.active.type === 'normal') term.scrollToLine(scrollLine);
           } else if (msg.type === 'ready') {
-            retry = 0; readyRef.current = true; setStatus('已连接');
+            retry = 0; readyRef.current = true; setStatus('已连接'); setOffline(null);
             cwdRef.current = msg.session.cwd; resize();
           } else if (msg.type === 'output') {
             const base = cwdRef.current;
@@ -283,19 +287,21 @@ export function SessionPane({ session, token, active, blocked, fontFamily, inter
       };
       ws.onclose = event => {
         if (disposed || ws !== connection) return;
-        readyRef.current = false;
+        readyRef.current = false; setOffline(null);
         if (event.code === 4406) { setStatus('需要刷新页面'); setNotice('终端协议已更新，请刷新页面'); return; }
         if (event.code === 4401) { logout(); return; }
         if (event.code === 4404) { setStatus('会话已结束'); return; }
         retry++; const delay = Math.min(30_000, 700 * 2 ** Math.min(retry, 6));
         setStatus(`已断开 · ${Math.ceil(delay / 1000)} 秒后重连`);
+        setOffline({ retryAt: Date.now() + delay });
         reconnectTimer = window.setTimeout(connect, delay);
       };
       ws.onerror = () => { if (!disposed && ws === connection) { setStatus('连接出错'); } };
       });
     };
     connect();
-    return () => { disposed = true; if (reconnectTimer) clearTimeout(reconnectTimer); observer.disconnect(); if (resizeTimer) clearTimeout(resizeTimer); document.removeEventListener('visibilitychange', scheduleResize); readyRef.current = false; claimRef.current = () => {}; activateRef.current = () => {}; responses.dispose(); clipboard.dispose(); inputFocus.dispose(); updateInputFocusRef.current = () => {}; selection.dispose(); scrolling.dispose(); touch.dispose(); cancelTouchRef.current = () => {}; geometry.dispose(); inputDisposable.dispose(); linkDisposable.dispose(); ws?.close(); if (socket.current === ws) socket.current = null; term.dispose(); if (termRef.current === term) termRef.current = null; revokeHover(); revokePreview(); };
+    const stopListening = onReconnectRequest(() => { if (reconnectTimer !== undefined) { clearTimeout(reconnectTimer); connect(); } });
+    return () => { disposed = true; stopListening(); if (reconnectTimer) clearTimeout(reconnectTimer); observer.disconnect(); if (resizeTimer) clearTimeout(resizeTimer); document.removeEventListener('visibilitychange', scheduleResize); readyRef.current = false; claimRef.current = () => {}; activateRef.current = () => {}; responses.dispose(); clipboard.dispose(); inputFocus.dispose(); updateInputFocusRef.current = () => {}; selection.dispose(); scrolling.dispose(); touch.dispose(); cancelTouchRef.current = () => {}; geometry.dispose(); inputDisposable.dispose(); linkDisposable.dispose(); ws?.close(); if (socket.current === ws) socket.current = null; term.dispose(); if (termRef.current === term) termRef.current = null; revokeHover(); revokePreview(); };
   }, [sessionId, token, inspect, activatePath, activateUrl, logout, revokeHover, revokePreview, handleApiError, setStatus, setNotice, copyText]);
 
   useEffect(() => {
@@ -346,6 +352,12 @@ export function SessionPane({ session, token, active, blocked, fontFamily, inter
       } catch (error) { if (!mounted.current) return; if (error instanceof UnauthorizedError) logout(); else update(errorText(error), true); }
     });
   };
+  useEffect(() => {
+    for (const { file, text } of restored.attachments) {
+      if (text === undefined) uploadFile(file); // 旧会话的图片已随会话删除，需要重新上传。
+      else setUploads(items => [...items, { id: ++uploadId.current, file, text, state: '待发送', failed: false }]);
+    }
+  }, []);
   const sendKey = (data: string): boolean => { if (!activeRef.current) return false; if (socket.current?.readyState !== WebSocket.OPEN || !readyRef.current) { setNotice('连接未就绪，输入未发送'); return false; } claimRef.current(); socket.current.send(JSON.stringify({ type: 'input', data } satisfies ClientMessage)); return true; };
   const sendDraft = async (explicit = false) => {
     if (!activeRef.current || sendingRef.current) return;
@@ -365,7 +377,9 @@ export function SessionPane({ session, token, active, blocked, fontFamily, inter
       if (socket.current?.readyState === WebSocket.OPEN) {
         const payload = [text, ...attachments.map(item => item.text ?? (item.path ? quoteForShell(item.path) : ''))].filter(Boolean).join('\n');
         if (!payload.trim()) return;
-        claimRef.current(); socket.current.send(JSON.stringify({ type: 'paste', text: payload, submit: true } satisfies ClientMessage));
+        const message = JSON.stringify({ type: 'paste', text: payload, submit: true } satisfies ClientMessage);
+        if (new TextEncoder().encode(message).length > maxMessageBytes) { setNotice('内容超过 1 MB，未发送；请保存为文件后发送路径'); return; }
+        claimRef.current(); socket.current.send(message);
         try { appendSendHistory(payload); } catch { setNotice('文字已发送，但发送历史保存失败'); }
         historyCursor.current = null;
         setDraft(value => value === text ? '' : value);
@@ -382,8 +396,17 @@ export function SessionPane({ session, token, active, blocked, fontFamily, inter
     if (active) activateRef.current();
     else { revokeHover(); termRef.current?.blur(); composing.current = false; copyModeRef.current = false; updateInputFocusRef.current(); setCopyMode(false); cancelTouchRef.current(); }
   }, [active, revokeHover]);
+  useEffect(() => {
+    // 触屏不自动聚焦，避免切换标签时弹出键盘；窗口没有焦点时不抢占。
+    if (!focusable || !document.hasFocus() || window.matchMedia('(hover: none) and (pointer: coarse)').matches) return;
+    if (lastFocus.current === 'draft') draftInput.current?.focus({ preventScroll: true });
+    else termRef.current?.focus();
+  }, [focusable]);
 
-  return <div className="content session-pane" hidden={!active} inert={blocked} data-session-id={sessionId}><div className="terminal-pane"><div className="terminal-wrap" onPasteCapture={onPaste} onDrop={onDrop} onDragOver={e => e.preventDefault()}><div ref={terminalHost} className="terminal-host" /></div><div className="composer-dock"><div className="composer-panel" onPasteCapture={onPaste} onDrop={onDrop} onDragOver={e => e.preventDefault()}>
+  return <div className="content session-pane" hidden={!active} inert={blocked} data-session-id={sessionId} onFocusCapture={event => {
+      if (event.target === draftInput.current) lastFocus.current = 'draft';
+      else if (terminalHost.current?.contains(event.target)) lastFocus.current = 'terminal';
+    }}><div className="terminal-pane">{offline && <ConnectionBanner retryAt={offline.retryAt} />}<div className="terminal-wrap" onPasteCapture={onPaste} onDrop={onDrop} onDragOver={e => e.preventDefault()}><div ref={terminalHost} className="terminal-host" /></div><div className="composer-dock"><div className="composer-panel" onPasteCapture={onPaste} onDrop={onDrop} onDragOver={e => e.preventDefault()}>
         {uploads.length > 0 && <div className="composer-attachments" aria-label="待发送附件">
           <span className="attachment-count" title={`${uploads.length} 个附件`}><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><path d="m21 11.5-8.5 8.5a6 6 0 0 1-8.5-8.5l9-9a4 4 0 0 1 5.7 5.7l-9 9a2 2 0 0 1-2.9-2.9l8.5-8.5" /></svg> {uploads.length}</span>
           <div className="attachment-list">{uploads.map(item => <div key={item.id} className={`attachment-card ${item.failed ? 'error' : ''}`}>
@@ -413,4 +436,4 @@ export function SessionPane({ session, token, active, blocked, fontFamily, inter
           <button className="composer-send" title={status === '已连接' ? '发送到当前会话' : status} onClick={() => void sendDraft(true)} disabled={(!draft.trim() && !uploads.length) || sending || status !== '已连接'}>{sending ? '等待上传…' : status !== '已连接' ? '未连接' : '发送'}<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg></button>
         </div>
       </div></div></div>{preview && <FilePreviewDialog preview={preview} onClose={revokePreview} onCopy={() => void navigator.clipboard.writeText(preview.file.path).then(() => setNotice('路径已复制')).catch(error => setNotice(`复制失败：${errorText(error)}`))} onDownload={() => void download(preview.file, preview.localFile)} />}<input ref={fileInput} className="hidden" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple onChange={e => { const files = [...(e.target.files || [])]; e.target.value = ''; files.forEach(uploadFile); }} />{hover?.url && <div className="hover-card" style={{ left: Math.min(hover.x + 16, window.innerWidth - 240), top: Math.min(hover.y + 16, window.innerHeight - 220) }}><img src={hover.url} alt={hover.file.name} /><span>{hover.file.name}</span></div>}</div>;
-}
+});

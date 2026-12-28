@@ -6,7 +6,9 @@ export function FilePreviewDialog({ preview, onClose, onCopy, onDownload }: {
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => { const dialog = ref.current!; dialog.showModal(); return () => dialog.close(); }, []);
-  const { file, loading, error, url, text } = preview;
+  const { file, loading, error, url, text, line } = preview;
+  const lineMark = useRef<HTMLSpanElement>(null);
+  useEffect(() => { lineMark.current?.scrollIntoView({ block: 'center' }); }, [text, line]);
   return <dialog ref={ref} className="file-preview-dialog" aria-labelledby="file-preview-title"
     onCancel={event => { event.preventDefault(); onClose(); }}
     onClick={event => { if (event.target === ref.current) { const rect = ref.current!.getBoundingClientRect(); if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) onClose(); } }}>
@@ -15,7 +17,7 @@ export function FilePreviewDialog({ preview, onClose, onCopy, onDownload }: {
     <div className="file-preview-content">
       {loading && <p role="status">正在加载预览…</p>}
       {error && <p className="error" role="alert">{error}</p>}
-      {!loading && !error && text !== undefined && <pre>{text}</pre>}
+      {!loading && !error && text !== undefined && <pre>{line && <span ref={lineMark} className="preview-line" style={{ top: `calc(14px + ${line - 1} * 1.6em)` }} />}{text}</pre>}
       {!loading && !error && url && <img src={url} alt={file.name} />}
       {!loading && !error && text === undefined && !url && <p>此文件暂不支持直接预览，可下载查看。</p>}
     </div>

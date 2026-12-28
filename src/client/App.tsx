@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ServerInfo, SessionInfo } from '../shared/protocol';
 import { api, errorText, UnauthorizedError } from './api';
 import { CloseSessionDialog } from './CloseSessionDialog';
@@ -13,18 +13,14 @@ import { SettingsDialog } from './SettingsDialog';
 import { defaultTerminalFont } from './terminalFont';
 import { loadClientSettings, saveClientSettings } from './clientSettings';
 import { useInputFocusPolicy } from './inputFocus';
+import { loadSelectedTab, neighborTab, saveSelectedTab } from './selectedTab';
+import { moveDraft, pruneDrafts } from './drafts';
 import { useSessions } from './useSessions';
 import { useSessionGroups } from './useSessionGroups';
-import type { TabLayout } from '../shared/tabLayout';
+import { sessionTabBlocks, type TabLayout } from '../shared/tabLayout';
 
 const tokenKey = 'web-terminal.token';
-const selectedTabKey = 'web-terminal.selectedTab';
 const emptyLayout: TabLayout = { order: [], groups: [] };
-
-function loadSelectedTab() {
-  try { return sessionStorage.getItem(selectedTabKey); }
-  catch { return null; }
-}
 
 export default function App() {
   useVisualViewport();
@@ -58,24 +54,27 @@ export default function App() {
     setSelected(id);
   }, []);
   const logout = useCallback(() => {
-    localStorage.removeItem(tokenKey); setToken(null); setSelected(null);
+    localStorage.removeItem(tokenKey); setToken(null); setSelected(null); pruneDrafts(new Set());
     setVisited([]); setPendingClose(null); setCloseError(null); setDismissedEndedSession(null);
   }, []);
   const handleApiError = useCallback((error: unknown, message: string) => { if (error instanceof UnauthorizedError) logout(); else setNotice(`${message}：${errorText(error)}`); }, [logout, setNotice]);
   const { sessions, setSessions, loaded: sessionsLoaded, reachable, tabLayout, updateLayout, refreshLayout } = useSessions(token, logout, handleApiError);
   const { change: changeLayout, flush: flushLayout } = useSessionGroups(token, updateLayout, handleApiError);
-  useEffect(() => {
+  const tabOrder = useRef<{ id: string; collapsed: boolean }[]>([]);
+  useLayoutEffect(() => {
     if (!sessionsLoaded) return;
     const ids = new Set(sessions.map(session => session.id));
+    pruneDrafts(ids, replacingId);
+    // 当前标签被关闭（包括在其他设备上）时，按关闭前的显示顺序切到相邻标签。
+    const missing = selected && selected !== replacingId && !ids.has(selected);
+    const next = missing ? neighborTab(tabOrder.current, selected, ids) : null;
+    tabOrder.current = sessionTabBlocks(sessions, tabLayout ?? emptyLayout)
+      .flatMap(block => block.sessions.map(session => ({ id: session.id, collapsed: !!block.group?.collapsed })));
+    if (next) selectSession(next);
+    else if (missing) setSelected(null);
     setVisited(previous => previous.every(id => ids.has(id)) ? previous : previous.filter(id => ids.has(id)));
-    setSelected(previous => previous && previous !== replacingId && !ids.has(previous) ? null : previous);
-  }, [sessions, sessionsLoaded, replacingId]);
-  useEffect(() => {
-    try {
-      if (selected) sessionStorage.setItem(selectedTabKey, selected);
-      else sessionStorage.removeItem(selectedTabKey);
-    } catch { /* 窗口仍保留当前选择。 */ }
-  }, [selected]);
+  }, [sessions, sessionsLoaded, replacingId, selected, tabLayout, selectSession]);
+  useEffect(() => { saveSelectedTab(selected); }, [selected]);
   useEffect(() => {
     const saved = localStorage.getItem(tokenKey);
     if (!saved) { setAuthChecking(false); return; }
@@ -117,6 +116,7 @@ export default function App() {
         return remaining.some(session => session.id === created.id) ? remaining : [...remaining, created];
       });
       if (replaced) {
+        moveDraft(replaced.id, created.id);
         void refreshLayout();
         setVisited(list => list.includes(created.id) ? list : [...list, created.id]);
         setSelected(id => id === replaced.id ? created.id : id);
@@ -131,7 +131,7 @@ export default function App() {
   const endSession = async (session: SessionInfo) => {
     if (!token || closing) return;
     setClosing(true); setCloseError(null);
-    try { await api(token, `/api/sessions/${encodeURIComponent(session.id)}`, { method: 'DELETE' }); setSessions(list => list.filter(s => s.id !== session.id)); setSelected(current => current === session.id ? null : current); setPendingClose(current => current?.id === session.id ? null : current); setNotice('会话已结束'); }
+    try { await api(token, `/api/sessions/${encodeURIComponent(session.id)}`, { method: 'DELETE' }); setSessions(list => list.filter(s => s.id !== session.id)); setPendingClose(current => current?.id === session.id ? null : current); setNotice('会话已结束'); }
     catch (error) { setCloseError({ id: session.id, text: errorText(error) }); handleApiError(error, '结束失败'); }
     finally { setClosing(false); }
   };
@@ -143,7 +143,7 @@ export default function App() {
     {creating && <DirectoryPicker token={token} initialPath={workspaceFolders[0]?.path || current?.cwd || info?.defaultCwd || ''} home={info?.defaultCwd || ''} folders={workspaceFolders} busy={busy} onCreate={createSession} onClose={() => setCreating(false)} onUnauthorized={logout} />}
   </header><div className="workspace">
     {!current && <div className="content"><div className="terminal-pane"><div className="empty-session"><strong>命令行终端</strong><p>{sessions.length ? '选择已有会话继续使用，或新建一个 Shell。' : '新建一个普通 Shell，运行你需要的命令。'}</p><button className="primary" disabled={busy} onClick={() => setCreating(true)}>新建 Shell</button></div></div></div>}
-    {sessions.filter(session => visited.includes(session.id)).map(session => <SessionPane key={session.id} session={session} token={token} active={selected === session.id} blocked={endedSession?.id === session.id} fontFamily={fontFamily} interactionMode={settings.interactionMode} maxUploadBytes={info?.maxUploadBytes ?? 20 * 1024 * 1024} onNotice={setNotice} onUnauthorized={logout} />)}
+    {sessions.filter(session => visited.includes(session.id)).map(session => <SessionPane key={session.id} sessionId={session.id} cwd={session.cwd} token={token} active={selected === session.id} blocked={endedSession?.id === session.id} focusable={selected === session.id && !endedSession && !pendingClose && !creating && !settingsOpen} fontFamily={fontFamily} interactionMode={settings.interactionMode} maxUploadBytes={info?.maxUploadBytes ?? 20 * 1024 * 1024} onNotice={setNotice} onUnauthorized={logout} />)}
     {endedSession && <SessionEndedDialog key={endedSession.id} session={endedSession} busy={busy || closing} error={closeError?.id === endedSession.id ? closeError.text : ''} onCancel={() => { setCloseError(null); setDismissedEndedSession(endedSession.id); }} onCloseTab={() => void endSession(endedSession)} onCreate={() => createSession(endedSession.cwd, endedSession)} />}
   </div>
   {notice.text && <MessageToast key={notice.id} message={notice.text} onClose={clearNotice} />}

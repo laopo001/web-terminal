@@ -454,6 +454,19 @@ test('大量输出合并推送且内容完整有序，跟不上的客户端不�
   } finally { for (const socket of sockets) socket.terminate(); await f.close(); }
 });
 
+test('超过 128 KB 的草稿完整送达，连接保持', async () => {
+  const f = await fixture();
+  try {
+    const { id } = await (await f.api('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).json();
+    const terminal = await connect(f.url(), f.config.token, id);
+    terminal.send("python3 -c \"import os,tty; tty.setraw(0); os.write(1,b'RAW_'+b'READY'); n=0; b=b''\nwhile not b.endswith(b'\\r'): b=os.read(0,65536); n+=len(b)\nos.write(1,b'COUNT:'+str(n).encode()+b';')\"\r");
+    await terminal.waitFor('RAW_READY');
+    terminal.ws.send(JSON.stringify({ type: 'paste', text: '中'.repeat(200_000), submit: true }));
+    await terminal.waitFor('COUNT:600001;');
+    assert.equal(terminal.ws.readyState, WebSocket.OPEN); terminal.ws.terminate();
+  } finally { await f.close(); }
+});
+
 test('标题动画合并推送，最终状态不丢失', async () => {
   const f = await fixture();
   const sockets: WebSocket[] = [];

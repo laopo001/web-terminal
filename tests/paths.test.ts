@@ -14,6 +14,24 @@ test('recognizes markdown, Chinese and quoted paths with spaces', () => {
   assert.equal(findPaths('~/pictures/test.png')[0]?.path, '~/pictures/test.png');
   assert.equal(findPaths('file:///tmp/100%.png')[0]?.path, '/tmp/100%.png');
 });
+test('识别编译器和 grep 的行列位置，链接只覆盖路径与位置', () => {
+  const cases: [string, object][] = [
+    ['src/a.ts:12:5 error', { path: 'src/a.ts', start: 0, end: 13, line: 12, column: 5 }],
+    ['src/a.ts(12,5): error TS1', { path: 'src/a.ts', start: 0, end: 14, line: 12, column: 5 }],
+    ['src/a.d.ts:12:import x', { path: 'src/a.d.ts', start: 0, end: 13, line: 12 }],
+    ["src/a.ts:7:load('x.ts')", { path: 'src/a.ts', start: 0, end: 10, line: 7 }],
+    ['    at run (/home/u/a.mjs:10:3)', { path: '/home/u/a.mjs', start: 12, end: 30, line: 10, column: 3 }],
+    ['at file:///home/u/a.mjs:10:3', { path: '/home/u/a.mjs', start: 3, end: 28, line: 10, column: 3 }],
+    ['README.md:3: text', { path: 'README.md', start: 0, end: 11, line: 3 }],
+  ];
+  for (const [text, expected] of cases) assert.deepEqual(findPaths(text)[0], expected, text);
+});
+test('识别不带目录的常见文件名，不影响域名、版本号和带空格的引号路径', () => {
+  assert.deepEqual(findPaths('README.md  package.json shot.png，见 a.ts.').map(item => item.path), ['README.md', 'package.json', 'shot.png', 'a.ts']);
+  for (const text of ['example.com', 'v1.2.3', 'archive.zip', 'mailto:dev@example.sh', 'https://x.com/a.md']) assert.deepEqual(findPaths(text), [], text);
+  assert.deepEqual(findPaths('open "/home/me/my images/a b.webp"').map(item => item.path), ['/home/me/my images/a b.webp']);
+  assert.deepEqual(findPaths('src/dir/a.ts').map(item => item.path), ['src/dir/a.ts']);
+});
 test('joins soft wraps without changing hard line boundaries', () => {
   assert.equal(unwrapTerminalRows(['/home/me/im', 'age.png', 'next'], [false, true, false]), '/home/me/image.png\nnext');
 });

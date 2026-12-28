@@ -14,6 +14,7 @@ import type { Config } from './config.ts';
 import { embeddingHeaders } from './embedding.ts';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { maxMessageBytes } from '../shared/protocol.ts';
 import { serviceName, serviceProtocol, serviceVersion } from '../shared/service.ts';
 
 export async function createApp(config: Config, options: { dev?: boolean; staticFiles?: boolean; staticDir?: string; instanceId?: string; managed?: boolean } = {}) {
@@ -93,7 +94,7 @@ export async function createApp(config: Config, options: { dev?: boolean; static
   });
   app.use('/api', (_req, res) => res.status(404).json({ error: '接口不存在' }));
 
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 128 * 1024 });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: maxMessageBytes });
   server.on('upgrade', (req, socket, head) => {
     if (new URL(req.url || '/', 'http://localhost').pathname !== '/ws') {
       if (!options.dev) socket.destroy();

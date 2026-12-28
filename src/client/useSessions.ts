@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ClientMessage, ServerMessage, SessionInfo } from '../shared/protocol';
 import type { TabLayout } from '../shared/tabLayout';
 import { api } from './api';
+import { onReconnectRequest } from './reconnect';
 
 /** 会话状态订阅覆盖所有标签，不连接 PTY，也不参与尺寸控制。 */
 export function useSessions(token: string | null, onUnauthorized: () => void, onError: (error: unknown, message: string) => void) {
@@ -38,6 +39,7 @@ export function useSessions(token: string | null, onUnauthorized: () => void, on
     }).catch(error => { if (!disposed && !received) onError(error, '加载会话失败'); });
     void refreshLayout();
     const connect = () => {
+      timer = undefined;
       if (disposed) return;
       const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`);
       socket = ws;
@@ -69,7 +71,9 @@ export function useSessions(token: string | null, onUnauthorized: () => void, on
       ws.onerror = () => { if (!disposed && socket === ws) setReachable(false); };
     };
     connect();
+    const stopListening = onReconnectRequest(() => { if (timer !== undefined) { clearTimeout(timer); connect(); } });
     return () => {
+      stopListening();
       disposed = true; liveLayout.current = false; layoutRequest.current++;
       clearTimeout(timer); socket?.close();
     };

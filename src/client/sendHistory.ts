@@ -11,5 +11,13 @@ export function loadSendHistory(): string[] {
 
 export function appendSendHistory(text: string): void {
   if (!text.trim()) return;
-  localStorage.setItem(storageKey, JSON.stringify([...loadSendHistory(), text].slice(-historyLimit)));
+  let entries = [...loadSendHistory(), text].slice(-historyLimit);
+  for (;;) {
+    try { localStorage.setItem(storageKey, JSON.stringify(entries)); return; }
+    catch (error) {
+      if (entries.length <= 1) throw error;
+      // 空间不足时舍弃较早的一半，保留最近内容。
+      entries = entries.slice(Math.ceil(entries.length / 2));
+    }
+  }
 }

@@ -29,6 +29,19 @@ test('发送历史保留重复、多行和最近 100 条，跨读取恢复', () 
   }
 });
 
+test('空间不足时舍弃较早的历史，保留最近内容', () => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  let data = '';
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: () => data, setItem: (_: string, value: string) => { if (value.length > 50) throw new Error('quota'); data = value; },
+  } });
+  try {
+    for (let i = 0; i < 20; i++) appendSendHistory(`命令 ${i}`);
+    assert.equal(loadSendHistory().at(-1), '命令 19');
+    assert.throws(() => appendSendHistory('x'.repeat(100)), /quota/);
+  } finally { if (previous) Object.defineProperty(globalThis, 'localStorage', previous); else Reflect.deleteProperty(globalThis, 'localStorage'); }
+});
+
 test('存储不可用时读取安全回退，保存失败可由发送流程提示', () => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw new Error('storage denied'); } });

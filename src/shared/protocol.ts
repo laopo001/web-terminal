@@ -1,5 +1,8 @@
 import type { TabLayout } from './tabLayout.ts';
 
+/** 单条 WebSocket 消息上限，超出时服务端会断开连接，客户端需在发送前检查。 */
+export const maxMessageBytes = 1024 * 1024;
+
 /** CLI 通过 OSC 9;4 报告的进度；状态 0 对应清除 progress。 */
 export interface TerminalProgress {
   state: 1 | 2 | 3 | 4;
