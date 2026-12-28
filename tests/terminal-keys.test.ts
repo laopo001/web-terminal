@@ -10,14 +10,15 @@ test('方向按钮遵循终端普通模式与应用光标模式', () => {
   }
 });
 
-test('触屏快捷键包含斜杠并按顺序发送对应按键序列', () => {
+test('触屏快捷键包含斜杠与波浪号并按顺序发送对应按键序列', () => {
   assert.deepEqual(
     MOBILE_TERMINAL_KEYS.map(key => [key.id, key.label]),
-    [['tab', 'Tab'], ['slash', '/'], ['left', '←'], ['up', '↑'], ['down', '↓'], ['right', '→']],
+    [['tab', 'Tab'], ['slash', '/'], ['tilde', '~'], ['left', '←'], ['up', '↑'], ['down', '↓'], ['right', '→']],
   );
   for (const applicationMode of [false, true]) {
     assert.equal(mobileKeySequence('tab', applicationMode), '\t');
     assert.equal(mobileKeySequence('slash', applicationMode), '/');
+    assert.equal(mobileKeySequence('tilde', applicationMode), '~');
     for (const direction of ['left', 'up', 'down', 'right'] as const) {
       assert.equal(mobileKeySequence(direction, applicationMode), arrowSequence(direction, applicationMode));
     }
