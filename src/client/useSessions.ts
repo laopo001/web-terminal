@@ -60,12 +60,11 @@ export function useSessions(token: string | null, onUnauthorized: () => void, on
       };
       ws.onclose = event => {
         if (disposed || socket !== ws) return;
-        const hadLiveLayout = liveLayout.current;
+        // 断线由连接横幅提示；重连后服务会推送完整布局，这里不再单独请求。
         liveLayout.current = false;
         setReachable(false);
         if (event.code === 4401) { onUnauthorized(); return; }
         if (event.code === 4404 || event.code === 4406) { onError(new Error('请更新并重启服务，再刷新页面'), '会话状态订阅不可用'); return; }
-        if (hadLiveLayout) void refreshLayout();
         timer = window.setTimeout(connect, Math.min(30_000, 700 * 2 ** Math.min(++retry, 6)));
       };
       ws.onerror = () => { if (!disposed && socket === ws) setReachable(false); };
